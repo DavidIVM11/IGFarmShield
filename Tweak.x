@@ -15,6 +15,7 @@
 #import <arpa/inet.h>
 #import <ifaddrs.h>
 #import <net/if.h>
+#import <netdb.h>
 #import <sys/sysctl.h>
 #import <os/lock.h>
 #import <dlfcn.h>
@@ -119,9 +120,10 @@ static os_unfair_lock s_idfvLock = OS_UNFAIR_LOCK_INIT;
 static BOOL s_cachedTunnelUp = NO;
 static CFAbsoluteTime s_lastTunnelCheck = 0;
 
-// Unicamente hooks de funciones C completas en espacio de usuario (con validacion de punteros)
+// Unicamente hooks de funciones C completas en espacio de usuario (seguros en ElleKit)
 static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_getifaddrs)(struct ifaddrs **) = NULL;
+static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
 static CFDictionaryRef (*orig_CNCopyCurrentNetworkInfo)(CFStringRef) = NULL;
 static Boolean (*orig_SCNetworkReachabilityGetFlags)(SCNetworkReachabilityRef, SCNetworkReachabilityFlags *) = NULL;
 
@@ -739,7 +741,7 @@ static void ensureProfileLoaded(void) {
 }
 
 // ============================================================================
-// CAPSULA SUPERIOR CON MONITOR LOCAL DE TUNEL (SIN PETICIONES EXTERNAS)
+// CAPSULA SUPERIOR CON MONITOR LOCAL DE TUNEL
 // ============================================================================
 static void refreshBadgePillStateOnMain(void) {
     if (!persistentBadgePill) return;
@@ -780,9 +782,9 @@ static void startTunnelWatchdogTimer(void) {
     s_tunnelWatchdogTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     if (!s_tunnelWatchdogTimer) return;
     dispatch_source_set_timer(s_tunnelWatchdogTimer,
-                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)),
-                              (uint64_t)(2.5 * NSEC_PER_SEC),
-                              (uint64_t)(0.5 * NSEC_PER_SEC));
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                              (uint64_t)(2.0 * NSEC_PER_SEC),
+                              (uint64_t)(0.3 * NSEC_PER_SEC));
     dispatch_source_set_event_handler(s_tunnelWatchdogTimer, ^{
         if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
             refreshBadgePillStateOnMain();
@@ -1111,8 +1113,19 @@ static BOOL isHiddenPathForTargetAppC(const char *path) {
 %end
 
 // ============================================================================
-// COHERENCIA DE RED, KILL-SWITCH EN SESION, CARRIER SINTETICO Y GETIFADDRS
+// COHERENCIA DE RED, KILL-SWITCH C++/POSIX, CARRIER SINTETICO Y GETIFADDRS
 // ============================================================================
+static int custom_getaddrinfo(const char *hostname, const char *servname, const struct addrinfo *hints, struct addrinfo **res) {
+    if (!orig_getaddrinfo) return EAI_FAIL;
+    if (!s_inInternalCall) {
+        ensureProfileReadyInline();
+        if (s_spoofNetwork && !hasActiveUtunTunnelCached()) {
+            return EAI_NONAME;
+        }
+    }
+    return orig_getaddrinfo(hostname, servname, hints, res);
+}
+
 static Boolean custom_SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef target, SCNetworkReachabilityFlags *flags) {
     if (!orig_SCNetworkReachabilityGetFlags) return FALSE;
     Boolean ok = orig_SCNetworkReachabilityGetFlags(target, flags);
@@ -1167,7 +1180,6 @@ static Boolean custom_SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef tar
                 @"HTTPSPort": @9
             };
         }
-        if (orig != nil) return @{};
     }
     return orig;
 }
@@ -1267,6 +1279,17 @@ static int custom_getifaddrs(struct ifaddrs **ifap) {
     if (res != 0 || !ifap || !*ifap || s_inInternalCall) return res;
     ensureProfileReadyInline();
     if (!s_spoofNetwork) return res;
+
+    BOOL tunnelUp = hasActiveUtunTunnelCached();
+    if (!tunnelUp) {
+        struct ifaddrs *head = *ifap;
+        if (head && head->ifa_name) {
+            head->ifa_name = (char *)"lo0";
+            head->ifa_flags &= ~((unsigned int)IFF_UP);
+        }
+        if (head) head->ifa_next = NULL;
+        return res;
+    }
 
     BOOL hasLiveCellularIPv4 = NO;
     for (struct ifaddrs *scan = *ifap; scan != NULL; scan = scan->ifa_next) {
@@ -1573,9 +1596,12 @@ static int custom_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, vo
 %end
 
 %ctor {
-    // 1. Instalar unicamente hooks de librerias C de usuario (con validacion de punteros orig_*)
+    // 1. Instalar hooks de librerias C de usuario (con validacion de punteros orig_*)
     void *symGetifaddrs = dlsym(RTLD_DEFAULT, "getifaddrs");
     if (symGetifaddrs) MSHookFunction(symGetifaddrs, (void *)custom_getifaddrs, (void **)&orig_getifaddrs);
+
+    void *symGetaddrinfo = dlsym(RTLD_DEFAULT, "getaddrinfo");
+    if (symGetaddrinfo) MSHookFunction(symGetaddrinfo, (void *)custom_getaddrinfo, (void **)&orig_getaddrinfo);
 
     void *symSysctlbyname = dlsym(RTLD_DEFAULT, "sysctlbyname");
     if (symSysctlbyname) MSHookFunction(symSysctlbyname, (void *)custom_sysctlbyname, (void **)&orig_sysctlbyname);
