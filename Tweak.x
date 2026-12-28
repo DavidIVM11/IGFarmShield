@@ -33,7 +33,7 @@ void MSHookFunction(void *symbol, void *replace, void **result);
 #define BUNDLE_ID_INSTAGRAM @"com.burbn.instagram"
 #define BUNDLE_ID_EDITS @"com.burbn.basel"
 #define BUNDLE_ID_REDDIT @"com.reddit.Reddit"
-#define CURRENT_SCHEMA_VERSION 41
+#define CURRENT_SCHEMA_VERSION 42
 
 // ============================================================================
 // ESTADO INMUTABLE EN RAM (SINCRONIZADO CON BARRERA ATOMICA ARM64)
@@ -56,6 +56,7 @@ static float s_sessionBatteryBase = 0.62f;
 static float s_sessionBrightness = 0.48f;
 static float s_sessionVolume = 0.40f;
 static NSInteger s_sessionPasteboardCount = 8;
+static NSInteger s_launchPasteboardCount = -1;
 
 static time_t s_spoofedBootSec = 0;
 static suseconds_t s_spoofedBootUsec = 0;
@@ -127,6 +128,20 @@ static BOOL isInstagramFamilyBundle(NSString *bundleID) {
     if (!bundleID) return NO;
     return ([bundleID caseInsensitiveCompare:BUNDLE_ID_INSTAGRAM] == NSOrderedSame ||
             [bundleID caseInsensitiveCompare:BUNDLE_ID_EDITS] == NSOrderedSame);
+}
+
+// Lee el kern.boottime fisico real del kernel sin pasar por el hook
+static long long readRealKernelBootSec(void) {
+    int mib[2] = {CTL_KERN, KERN_BOOTTIME};
+    struct timeval realBoot = {0, 0};
+    size_t sz = sizeof(realBoot);
+    int rc = orig_sysctl
+        ? orig_sysctl(mib, 2, &realBoot, &sz, NULL, 0)
+        : sysctl(mib, 2, &realBoot, &sz, NULL, 0);
+    if (rc == 0 && realBoot.tv_sec > 1577836800LL) {
+        return (long long)realBoot.tv_sec;
+    }
+    return 0;
 }
 
 // ============================================================================
@@ -340,7 +355,7 @@ static void ensureProfileLoaded(void) {
 
     if (!profile || !profile[@"bootSessionUUID"]) {
         uint64_t seed = randomSeed64(keyUUID);
-        BOOL manualEnabled = (settingsEntry && settingsEntry[@"enabled"] != nil) ? [settingsEntry[@"enabled"] boolValue] : YES;
+        BOOL manualEnabled = (settingsEntry && settingsEntry[@"enabled"] != nil) ? [settingsEntry[@"enabled"] boolValue] : NO;
 
         profile = [@{
             @"schemaVersion": @(CURRENT_SCHEMA_VERSION),
@@ -378,7 +393,7 @@ static void ensureProfileLoaded(void) {
         }
     }
 
-    // Configurar Boot Session UUID y Boot Time coherentes
+    // Configurar Boot Session UUID y Boot Time respetando el Piso Fisico Real del kernel
     NSString *currentBootUUID = profile[@"bootSessionUUID"] ?: [[NSUUID UUID] UUIDString];
     strlcpy(s_cachedBootUUIDC, [currentBootUUID UTF8String], sizeof(s_cachedBootUUIDC));
 
@@ -387,16 +402,25 @@ static void ensureProfileLoaded(void) {
     int savedBootUsec = [profile[@"spoofedBootUsec"] intValue];
     time_t nowEpoch = time(NULL);
 
+    long long realBootSec = readRealKernelBootSec();
+    long long realUptimeWall = (realBootSec > 0 && realBootSec < (long long)nowEpoch) ? ((long long)nowEpoch - realBootSec) : 0;
+    long long maxAllowedBootSec = (realBootSec > 0 && realBootSec < (long long)nowEpoch)
+        ? (realBootSec - 600LL)
+        : ((long long)nowEpoch - 600LL);
+    long long maxHistorySpan = (realUptimeWall > 0) ? (realUptimeWall + (30LL * 86400LL)) : (30LL * 86400LL);
+
     BOOL hadPreviousBootRecord = (savedBootUUIDRef.length > 0);
     BOOL bootUUIDRotated = ![savedBootUUIDRef isEqualToString:currentBootUUID];
-    BOOL bootOutOfRange = (savedBootSec <= 0 || savedBootSec >= (nowEpoch - 600) || (nowEpoch - savedBootSec) > (30 * 86400));
+    BOOL bootViolatesPhysicalFloor = (savedBootSec > maxAllowedBootSec);
+    BOOL bootOutOfRange = (savedBootSec <= 0 || ((long long)nowEpoch - savedBootSec) > maxHistorySpan);
 
-    if (bootUUIDRotated || bootOutOfRange) {
+    if (bootUUIDRotated || bootViolatesPhysicalFloor || bootOutOfRange) {
         uint64_t bSeed = randomSeed64(currentBootUUID);
         long long offsetSec = (hadPreviousBootRecord && bootUUIDRotated)
-            ? (1800LL + (long long)(bSeed % 9000ULL))
+            ? (1800LL + (long long)(bSeed % 14400ULL))
             : (21600LL + (long long)(bSeed % 669600ULL));
-        savedBootSec = (long long)nowEpoch - offsetSec;
+        long long anchorBase = (realBootSec > 0 && realBootSec < (long long)nowEpoch) ? realBootSec : (long long)nowEpoch;
+        savedBootSec = anchorBase - offsetSec;
         savedBootUsec = (int)((bSeed >> 12) % 999999ULL);
         profile[@"spoofedBootEpoch"] = @(savedBootSec);
         profile[@"spoofedBootUsec"] = @(savedBootUsec);
@@ -405,34 +429,53 @@ static void ensureProfileLoaded(void) {
     s_spoofedBootSec = (time_t)savedBootSec;
     s_spoofedBootUsec = (suseconds_t)savedBootUsec;
 
-    double wallSinceBoot = (double)(nowEpoch - s_spoofedBootSec);
-    if (wallSinceBoot < 600.0) wallSinceBoot = 600.0;
+    double wallSinceBoot = (double)((long long)nowEpoch - savedBootSec);
+    if (wallSinceBoot < s_launchSystemUptime + 600.0) {
+        wallSinceBoot = s_launchSystemUptime + 600.0;
+    }
     uint64_t ratioSeed = deterministicHash64(currentBootUUID);
     double awakeRatio = 0.72 + ((double)(ratioSeed % 17ULL) / 100.0);
-    s_baseAwakeUptimeSec = wallSinceBoot * awakeRatio;
 
-    // Resolver activacion (Edits sigue el switch de Instagram)
-    BOOL contOn = (profile[@"enabled"] == nil) ? YES : [profile[@"enabled"] boolValue];
+    double candidateAwake = 0.0;
+    if (realBootSec > 0 && realBootSec > savedBootSec) {
+        double extraWall = (double)(realBootSec - savedBootSec);
+        candidateAwake = s_launchSystemUptime + (extraWall * awakeRatio);
+    } else {
+        candidateAwake = wallSinceBoot * awakeRatio;
+    }
+    if (candidateAwake < s_launchSystemUptime + 60.0) candidateAwake = s_launchSystemUptime + 60.0;
+    if (candidateAwake > wallSinceBoot - 30.0) candidateAwake = wallSinceBoot - 30.0;
+    s_baseAwakeUptimeSec = candidateAwake;
+
+    // Resolver activacion en modo fail-closed (no activa blindaje sorpresa en contenedores sin auditar)
     if (canReadGlobal) {
         BOOL masterOn = [loadedGlobal[@"masterEnabled"] boolValue];
         BOOL appOn = isInstagramFamilyBundle(bundleID)
             ? [loadedGlobal[@"enableIG"] boolValue]
             : [loadedGlobal[@"enableReddit"] boolValue];
-        s_shieldActive = (masterOn && appOn && contOn);
+        BOOL effectiveContOn = (settingsEntry && settingsEntry[@"enabled"] != nil)
+            ? [settingsEntry[@"enabled"] boolValue]
+            : ([diskLoaded isKindOfClass:[NSDictionary class]] && diskLoaded[@"enabled"] != nil
+                ? [diskLoaded[@"enabled"] boolValue]
+                : NO);
+        s_shieldActive = (masterOn && appOn && effectiveContOn);
+        profile[@"enabled"] = @(effectiveContOn);
         profile[@"masterEnabled"] = @(masterOn);
         profile[@"appEnabled"] = @(appOn);
         profile[@"effectiveShieldActive"] = @(s_shieldActive);
         if (loadedGlobal[@"showDebugBadge"] != nil) {
             profile[@"showDebugBadge"] = loadedGlobal[@"showDebugBadge"];
         }
-    } else if (profile[@"effectiveShieldActive"] != nil) {
-        s_shieldActive = [profile[@"effectiveShieldActive"] boolValue];
+    } else if ([diskLoaded isKindOfClass:[NSDictionary class]] && diskLoaded[@"effectiveShieldActive"] != nil) {
+        s_shieldActive = [diskLoaded[@"effectiveShieldActive"] boolValue];
     } else {
-        s_shieldActive = contOn;
+        s_shieldActive = NO;
     }
 
     s_liveProfile = profile;
-    persistLocalProfileIfChanged(localPlistPath, diskLoaded);
+    if ([diskLoaded isKindOfClass:[NSDictionary class]] || settingsEntry != nil) {
+        persistLocalProfileIfChanged(localPlistPath, diskLoaded);
+    }
 
     s_cachedContainerName = [profile[@"containerName"] ?: @"Default" copy];
     s_showDebugBadge = [profile[@"showDebugBadge"] boolValue];
@@ -735,11 +778,21 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 }
 %end
 
+// Contador aislado por contenedor con incremento natural si se copia dentro de la sesion
 %hook UIPasteboard
 - (NSInteger)changeCount {
     ensureProfileReadyInline();
     if (!s_spoofHardware && !s_spoofSecurity) return %orig;
-    return s_sessionPasteboardCount;
+    NSInteger realCount = %orig;
+    if (s_launchPasteboardCount < 0) {
+        s_launchPasteboardCount = realCount;
+    }
+    NSInteger delta = realCount - s_launchPasteboardCount;
+    if (delta < 0) {
+        s_launchPasteboardCount = realCount;
+        delta = 0;
+    }
+    return s_sessionPasteboardCount + delta;
 }
 %end
 
@@ -809,6 +862,45 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     ensureProfileReadyInline();
     if (!s_spoofLocation || s_inInternalCall || !s_cachedPreferredLangs) return %orig;
     return s_cachedPreferredLangs;
+}
+%end
+
+// Paridad de idioma en NSUserDefaults si el iPhone esta configurado en otro idioma
+%hook NSUserDefaults
+- (id)objectForKey:(NSString *)defaultName {
+    if (defaultName && !s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation) {
+        if ([defaultName isEqualToString:@"AppleLanguages"] && s_cachedPreferredLangs) {
+            return s_cachedPreferredLangs;
+        }
+        if ([defaultName isEqualToString:@"AppleLocale"] && s_cachedLocaleObj) {
+            return [s_cachedLocaleObj localeIdentifier];
+        }
+    }
+    return %orig;
+}
+- (NSArray *)arrayForKey:(NSString *)defaultName {
+    if (defaultName && !s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation) {
+        if ([defaultName isEqualToString:@"AppleLanguages"] && s_cachedPreferredLangs) {
+            return s_cachedPreferredLangs;
+        }
+    }
+    return %orig;
+}
+- (NSArray<NSString *> *)stringArrayForKey:(NSString *)defaultName {
+    if (defaultName && !s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation) {
+        if ([defaultName isEqualToString:@"AppleLanguages"] && s_cachedPreferredLangs) {
+            return s_cachedPreferredLangs;
+        }
+    }
+    return %orig;
+}
+- (NSString *)stringForKey:(NSString *)defaultName {
+    if (defaultName && !s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation) {
+        if ([defaultName isEqualToString:@"AppleLocale"] && s_cachedLocaleObj) {
+            return [s_cachedLocaleObj localeIdentifier];
+        }
+    }
+    return %orig;
 }
 %end
 
