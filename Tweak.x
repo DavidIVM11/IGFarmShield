@@ -75,6 +75,7 @@ static int (*orig_gethostname)(char *, size_t) = NULL;
 static CFTimeZoneRef (*orig_CFTimeZoneCopySystem)(void) = NULL;
 static CFTimeZoneRef (*orig_CFTimeZoneCopyDefault)(void) = NULL;
 static CFLocaleRef (*orig_CFLocaleCopyCurrent)(void) = NULL;
+static CFArrayRef (*orig_CFLocaleCopyPreferredLanguages)(void) = NULL;
 
 static void ensureProfileLoaded(void);
 
@@ -385,7 +386,7 @@ static void ensureProfileLoaded(void) {
     s_cachedContainerName = [profile[@"containerName"] ?: @"Default" copy];
     s_showDebugBadge = [profile[@"showDebugBadge"] boolValue];
 
-    // Flags por modulo (solo los modulos pasivos reales)
+    // Flags por modulo (desacoplados)
     s_spoofIDs = s_shieldActive && (profile[@"spoofIDs"] == nil ? YES : [profile[@"spoofIDs"] boolValue]);
     s_spoofLocation = s_shieldActive && (profile[@"spoofLocation"] == nil ? YES : [profile[@"spoofLocation"] boolValue]);
     s_spoofHardware = s_shieldActive && (profile[@"spoofHardware"] == nil ? YES : [profile[@"spoofHardware"] boolValue]);
@@ -545,14 +546,16 @@ static int custom_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, vo
     if (!orig_sysctlbyname) return -1;
     if (name && oldlenp && newp == NULL && !s_inInternalCall) {
         ensureProfileReadyInline();
-        if (strcmp(name, "kern.bootsessionuuid") == 0 && s_spoofIDs && s_cachedBootUUIDC[0] != '\0') {
-            return writeStringToSysctlBuffer(s_cachedBootUUIDC, oldp, oldlenp);
-        }
-        if (strcmp(name, "kern.boottime") == 0 && (s_spoofIDs || s_spoofHardware) && s_spoofedBootSec > 0) {
-            return writeBootTimeToSysctlBuffer(oldp, oldlenp);
-        }
-        if (strcmp(name, "kern.hostname") == 0 && (s_spoofIDs || s_spoofHardware)) {
-            return writeStringToSysctlBuffer("iPhone", oldp, oldlenp);
+        if (s_spoofIDs) {
+            if (strcmp(name, "kern.bootsessionuuid") == 0 && s_cachedBootUUIDC[0] != '\0') {
+                return writeStringToSysctlBuffer(s_cachedBootUUIDC, oldp, oldlenp);
+            }
+            if (strcmp(name, "kern.boottime") == 0 && s_spoofedBootSec > 0) {
+                return writeBootTimeToSysctlBuffer(oldp, oldlenp);
+            }
+            if (strcmp(name, "kern.hostname") == 0) {
+                return writeStringToSysctlBuffer("iPhone", oldp, oldlenp);
+            }
         }
     }
     return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
@@ -562,11 +565,13 @@ static int custom_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, 
     if (!orig_sysctl) return -1;
     if (name && namelen == 2 && name[0] == CTL_KERN && oldlenp && newp == NULL && !s_inInternalCall) {
         ensureProfileReadyInline();
-        if (name[1] == KERN_BOOTTIME && (s_spoofIDs || s_spoofHardware) && s_spoofedBootSec > 0) {
-            return writeBootTimeToSysctlBuffer(oldp, oldlenp);
-        }
-        if (name[1] == KERN_HOSTNAME && (s_spoofIDs || s_spoofHardware)) {
-            return writeStringToSysctlBuffer("iPhone", oldp, oldlenp);
+        if (s_spoofIDs) {
+            if (name[1] == KERN_BOOTTIME && s_spoofedBootSec > 0) {
+                return writeBootTimeToSysctlBuffer(oldp, oldlenp);
+            }
+            if (name[1] == KERN_HOSTNAME) {
+                return writeStringToSysctlBuffer("iPhone", oldp, oldlenp);
+            }
         }
     }
     return orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
@@ -576,7 +581,7 @@ static int custom_gethostname(char *name, size_t namelen) {
     if (!orig_gethostname) return -1;
     if (name && namelen > 0 && !s_inInternalCall) {
         ensureProfileReadyInline();
-        if (s_spoofIDs || s_spoofHardware) {
+        if (s_spoofIDs) {
             strlcpy(name, "iPhone", namelen);
             return 0;
         }
@@ -614,6 +619,16 @@ static CFLocaleRef custom_CFLocaleCopyCurrent(void) {
     return orig_CFLocaleCopyCurrent ? orig_CFLocaleCopyCurrent() : NULL;
 }
 
+static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
+    if (!s_inInternalCall) {
+        ensureProfileReadyInline();
+        if (s_spoofLocation && s_cachedPreferredLangs) {
+            return (CFArrayRef)CFRetain((__bridge CFArrayRef)s_cachedPreferredLangs);
+        }
+    }
+    return orig_CFLocaleCopyPreferredLanguages ? orig_CFLocaleCopyPreferredLanguages() : NULL;
+}
+
 // ============================================================================
 // HOOKS OBJECTIVE-C (AISLAMIENTO POR CONTENEDOR)
 // ============================================================================
@@ -627,7 +642,7 @@ static CFLocaleRef custom_CFLocaleCopyCurrent(void) {
 %hook UIDevice
 - (NSString *)name {
     ensureProfileReadyInline();
-    if (!s_spoofHardware && !s_spoofIDs) return %orig;
+    if (!s_spoofIDs) return %orig;
     return @"iPhone";
 }
 - (float)batteryLevel {
@@ -675,14 +690,14 @@ static CFLocaleRef custom_CFLocaleCopyCurrent(void) {
 %hook NSProcessInfo
 - (NSString *)hostName {
     ensureProfileReadyInline();
-    if (s_spoofIDs || s_spoofHardware) {
+    if (s_spoofIDs) {
         return @"iPhone.local";
     }
     return %orig;
 }
 - (NSTimeInterval)systemUptime {
     ensureProfileReadyInline();
-    if ((s_spoofIDs || s_spoofHardware) && s_spoofedBootSec > 0 && !s_inInternalCall) {
+    if (s_spoofIDs && s_spoofedBootSec > 0 && !s_inInternalCall) {
         return computeSpoofedSystemUptime();
     }
     return %orig;
@@ -791,6 +806,9 @@ static CFLocaleRef custom_CFLocaleCopyCurrent(void) {
 
     void *symCFLocaleCur = dlsym(RTLD_DEFAULT, "CFLocaleCopyCurrent");
     if (symCFLocaleCur) MSHookFunction(symCFLocaleCur, (void *)custom_CFLocaleCopyCurrent, (void **)&orig_CFLocaleCopyCurrent);
+
+    void *symCFLocaleLangs = dlsym(RTLD_DEFAULT, "CFLocaleCopyPreferredLanguages");
+    if (symCFLocaleLangs) MSHookFunction(symCFLocaleLangs, (void *)custom_CFLocaleCopyPreferredLanguages, (void **)&orig_CFLocaleCopyPreferredLanguages);
 
     %init;
 
