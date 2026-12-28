@@ -1,8 +1,8 @@
 Package: com.ivm.igfarmshield
 Name: IGFarmShield
-Version: 2.5.0
+Version: 2.5.1
 Architecture: iphoneos-arm64
-Description: Blindaje pasivo y coherencia C/ObjC por contenedor de Crane para Instagram, Edits (modo espejo) y Reddit.
+Description: Blindaje pasivo, piso fisico de uptime y coherencia C/CF/ObjC por contenedor de Crane para Instagram, Edits (modo espejo) y Reddit.
 Maintainer: IVM
 Author: IVM
 Section: Tweaks
