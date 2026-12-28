@@ -1,8 +1,8 @@
 Package: com.ivm.igfarmshield
 Name: IGFarmShield
-Version: 2.3.1
+Version: 2.4.0
 Architecture: iphoneos-arm64
-Description: Aislamiento integral de contenedores Crane, red TCP/CGNAT y anti-fingerprinting para Instagram y Reddit.
+Description: Blindaje pasivo y coherencia C/ObjC por contenedor de Crane para Instagram y Reddit.
 Maintainer: IVM
 Author: IVM
 Section: Tweaks
