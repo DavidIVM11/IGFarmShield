@@ -25,7 +25,11 @@ extern char **environ;
 #define CRANE_MAIN_JB @"/var/jb/var/mobile/Library/Preferences/com.opa334.crane.plist"
 #define CRANE_MAIN_VAR @"/var/mobile/Library/Preferences/com.opa334.crane.plist"
 #define LOCAL_PROFILE_FILENAME @".igshield_container.plist"
-#define CURRENT_SCHEMA_VERSION 40
+
+#define BUNDLE_ID_INSTAGRAM @"com.burbn.instagram"
+#define BUNDLE_ID_EDITS @"com.burbn.basel"
+#define BUNDLE_ID_REDDIT @"com.reddit.Reddit"
+#define CURRENT_SCHEMA_VERSION 41
 #define MAX_IP_HISTORY_ITEMS 10
 
 // ============================================================================
@@ -189,18 +193,37 @@ static NSString *localeForCountryCode(NSString *ccRaw) {
     return map[cc] ?: @"en_US";
 }
 
-// Cierre de proceso limpio sin dejar procesos zombie
-static void killAppProcessAsync(NSString *procName) {
-    if (!procName || procName.length == 0) return;
-    NSString *nameCopy = [procName copy];
+// Cierre limpio de procesos sin dejar procesos zombie
+static void killProcessesListAsync(NSArray<NSString *> *procNames, void (^completion)(void)) {
+    NSArray<NSString *> *namesCopy = [procNames copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        pid_t pid = 0;
-        const char *args[] = {"/var/jb/usr/bin/killall", "-9", [nameCopy UTF8String], NULL};
-        if (posix_spawn(&pid, args[0], NULL, NULL, (char *const *)args, environ) == 0 && pid > 0) {
-            int status = 0;
-            waitpid(pid, &status, 0);
+        for (NSString *procName in namesCopy) {
+            if (![procName isKindOfClass:[NSString class]] || procName.length == 0) continue;
+            pid_t pid = 0;
+            const char *args[] = {"/var/jb/usr/bin/killall", "-9", [procName UTF8String], NULL};
+            if (posix_spawn(&pid, args[0], NULL, NULL, (char *const *)args, environ) == 0 && pid > 0) {
+                int status = 0;
+                waitpid(pid, &status, 0);
+            }
+        }
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), completion);
         }
     });
+}
+
+static void killBundleProcessesAsync(NSString *bundleID) {
+    if (!bundleID || bundleID.length == 0) return;
+    if ([bundleID caseInsensitiveCompare:BUNDLE_ID_INSTAGRAM] == NSOrderedSame ||
+        [bundleID caseInsensitiveCompare:BUNDLE_ID_EDITS] == NSOrderedSame) {
+        killProcessesListAsync(@[@"Instagram", @"Basel", @"Edits"], nil);
+    } else if ([bundleID caseInsensitiveCompare:BUNDLE_ID_REDDIT] == NSOrderedSame) {
+        killProcessesListAsync(@[@"Reddit"], nil);
+    }
+}
+
+static void killAllManagedAppsAsync(void (^completion)(void)) {
+    killProcessesListAsync(@[@"Instagram", @"Basel", @"Edits", @"Reddit"], completion);
 }
 
 // Excluye ipsec* para evitar falsos positivos con Wi-Fi Calling (VoWiFi)
@@ -273,6 +296,31 @@ static void writeContainerLocalPlistSafely(NSDictionary *prof) {
     chmod([localPlist fileSystemRepresentation], 0644);
 }
 
+// Replica exactamente el perfil de Instagram al contenedor espejo de Edits con el mismo nombre
+static void syncMirroredEditsPlistForIGProfile(NSDictionary *igProf, NSDictionary *editsByName) {
+    if (![igProf isKindOfClass:[NSDictionary class]] || ![editsByName isKindOfClass:[NSDictionary class]]) return;
+    NSString *igName = [igProf[@"containerName"] isKindOfClass:[NSString class]] ? igProf[@"containerName"] : @"";
+    if (igName.length == 0) return;
+
+    NSDictionary *editsMeta = editsByName[[igName lowercaseString]];
+    if (![editsMeta isKindOfClass:[NSDictionary class]]) return;
+
+    NSString *editsPath = editsMeta[@"path"];
+    if (![editsPath isKindOfClass:[NSString class]] || editsPath.length == 0) return;
+
+    NSMutableDictionary *mirrored = [igProf mutableCopy];
+    [mirrored removeObjectForKey:@"ipHistory"];
+    mirrored[@"schemaVersion"] = @(CURRENT_SCHEMA_VERSION);
+    mirrored[@"bundleID"] = BUNDLE_ID_EDITS;
+    mirrored[@"containerUUID"] = editsMeta[@"uuid"] ?: igProf[@"containerUUID"];
+    mirrored[@"craneIdentifier"] = editsMeta[@"craneID"] ?: igName;
+    mirrored[@"containerName"] = editsMeta[@"name"] ?: igName;
+    mirrored[@"path"] = editsPath;
+    mirrored[@"mirroredFromIG"] = @YES;
+
+    writeContainerLocalPlistSafely(mirrored);
+}
+
 static void writeGlobalStateSafely(NSDictionary *stateDict) {
     if (!stateDict) return;
     [stateDict writeToFile:STATE_PLIST atomically:YES];
@@ -334,7 +382,7 @@ static NSDictionary *runLocalIPAudit(NSDictionary *stateDict,
         NSDictionary *other = byUUID[otherKey];
         if (![other isKindOfClass:[NSDictionary class]]) continue;
         NSString *otherName = other[@"containerName"] ?: otherKey;
-        NSString *otherBundle = [other[@"bundleID"] isEqualToString:@"com.burbn.instagram"] ? @"IG" : @"Reddit";
+        NSString *otherBundle = [other[@"bundleID"] isEqualToString:BUNDLE_ID_INSTAGRAM] ? @"IG" : @"Reddit";
         NSString *tag = [NSString stringWithFormat:@"%@ (%@)", otherName, otherBundle];
 
         NSMutableArray<NSString *> *otherIPs = [NSMutableArray array];
@@ -434,7 +482,7 @@ static NSArray<NSString *> *scanAllContainerIPCollisions(NSDictionary *stateDict
         if (![ip isKindOfClass:[NSString class]] || ![ip containsString:@"."]) continue;
         NSString *label = [NSString stringWithFormat:@"%@ (%@)",
                            p[@"containerName"] ?: k,
-                           [p[@"bundleID"] isEqualToString:@"com.burbn.instagram"] ? @"IG" : @"Reddit"];
+                           [p[@"bundleID"] isEqualToString:BUNDLE_ID_INSTAGRAM] ? @"IG" : @"Reddit"];
         if (!byExactIP[ip]) byExactIP[ip] = [NSMutableArray array];
         [byExactIP[ip] addObject:label];
     }
@@ -449,7 +497,7 @@ static NSArray<NSString *> *scanAllContainerIPCollisions(NSDictionary *stateDict
 }
 
 // ============================================================================
-// DETECCION DE CONTENEDORES DE CRANE (EN BACKGROUND)
+// DETECCION DE CONTENEDORES DE CRANE (IG, EDITS Y REDDIT)
 // ============================================================================
 static void parseCraneAppSubtree(id node, NSMutableDictionary *outContainers) {
     if (!node || !outContainers) return;
@@ -597,6 +645,29 @@ static NSString *findCraneNameByID(id node, NSString *targetID) {
     return nil;
 }
 
+static NSString *resolveReadableNameForCraneActiveID(NSString *activeID, NSArray *containersList, NSDictionary *craneMap) {
+    if (![activeID isKindOfClass:[NSString class]] || activeID.length == 0) return @"";
+    if ([activeID caseInsensitiveCompare:@"default"] == NSOrderedSame) return @"Default";
+
+    for (NSDictionary *p in containersList) {
+        if (![p isKindOfClass:[NSDictionary class]]) continue;
+        NSString *u = p[@"containerUUID"] ?: (p[@"uuid"] ?: @"");
+        NSString *cid = p[@"craneIdentifier"] ?: (p[@"craneID"] ?: @"");
+        NSString *name = p[@"containerName"] ?: (p[@"name"] ?: @"");
+        if ([activeID caseInsensitiveCompare:u] == NSOrderedSame ||
+            [activeID caseInsensitiveCompare:cid] == NSOrderedSame ||
+            [activeID caseInsensitiveCompare:name] == NSOrderedSame) {
+            return name.length > 0 ? name : activeID;
+        }
+    }
+
+    NSDictionary *entry = [craneMap isKindOfClass:[NSDictionary class]] ? craneMap[[activeID lowercaseString]] : nil;
+    if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"name"] isKindOfClass:[NSString class]] && [entry[@"name"] length] > 0) {
+        return entry[@"name"];
+    }
+    return activeID;
+}
+
 static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
                                                 NSMutableDictionary *byUUID,
                                                 NSString *bundleID,
@@ -604,7 +675,7 @@ static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
                                                 NSString *craneID,
                                                 NSString *dName,
                                                 NSString *path) {
-    if (!bundleID) bundleID = @"com.burbn.instagram";
+    if (!bundleID) bundleID = BUNDLE_ID_INSTAGRAM;
     if (!uuid || uuid.length == 0) uuid = craneID ?: @"Default";
     if (!craneID || craneID.length == 0) craneID = uuid;
 
@@ -716,7 +787,7 @@ static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
     }
 
     BOOL masterOn = [stateDict[@"masterEnabled"] boolValue];
-    BOOL appOn = [bundleID isEqualToString:@"com.burbn.instagram"]
+    BOOL appOn = [bundleID isEqualToString:BUNDLE_ID_INSTAGRAM]
         ? [stateDict[@"enableIG"] boolValue]
         : [stateDict[@"enableReddit"] boolValue];
     BOOL contOn = [profile[@"enabled"] boolValue];
@@ -826,12 +897,18 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 @property (nonatomic, strong) NSMutableDictionary *state;
 @property (nonatomic, strong) NSMutableArray *igContainersList;
 @property (nonatomic, strong) NSMutableArray *redditContainersList;
+@property (nonatomic, strong) NSMutableDictionary *editsContainersByName;
+@property (nonatomic, assign) NSUInteger editsContainerCount;
+@property (nonatomic, strong) NSString *igActiveCraneName;
+@property (nonatomic, strong) NSString *editsActiveCraneName;
+@property (nonatomic, assign) BOOL craneEditsDesync;
 @property (nonatomic, assign) BOOL tunnelActive;
 @property (nonatomic, strong) NSString *tunnelInterfaceName;
 @property (nonatomic, strong) NSString *tunnelLocalIP;
 @property (nonatomic, assign) BOOL isScanning;
 - (void)refreshAllAsyncWithCompletion:(void (^)(void))completion;
 - (void)syncAllContainerLocalPlists;
+- (BOOL)hasMirroredEditsForContainerName:(NSString *)cName;
 - (NSMutableDictionary *)profileForUUID:(NSString *)uuid;
 - (void)saveProfile:(NSMutableDictionary *)profile forUUID:(NSString *)uuid killBundle:(NSString *)bundleID;
 - (void)setContainer:(NSString *)targetUUID enabled:(BOOL)enabled inBundle:(NSString *)bundleID;
@@ -903,6 +980,11 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 
     self.igContainersList = [NSMutableArray array];
     self.redditContainersList = [NSMutableArray array];
+    self.editsContainersByName = [NSMutableDictionary dictionary];
+    self.editsContainerCount = 0;
+    self.igActiveCraneName = @"";
+    self.editsActiveCraneName = @"";
+    self.craneEditsDesync = NO;
     self.tunnelInterfaceName = @"Inactivo";
     self.tunnelLocalIP = @"";
 
@@ -931,6 +1013,21 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     [self refreshAllAsyncWithCompletion:^{
         [rc endRefreshing];
     }];
+}
+
+- (BOOL)hasMirroredEditsForContainerName:(NSString *)cName {
+    if (![cName isKindOfClass:[NSString class]] || cName.length == 0) return NO;
+    return (self.editsContainersByName[[cName lowercaseString]] != nil);
+}
+
+- (NSUInteger)mirroredEditsPairedCount {
+    NSUInteger paired = 0;
+    for (NSDictionary *ig in self.igContainersList) {
+        if ([self hasMirroredEditsForContainerName:ig[@"containerName"]]) {
+            paired++;
+        }
+    }
+    return paired;
 }
 
 - (NSUInteger)totalActiveContainersCount {
@@ -965,9 +1062,11 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     NSUInteger activeCount = [self totalActiveContainersCount];
     BOOL shielded = (masterOn && activeCount > 0);
 
-    UIColor *logoColor = (shielded && !self.tunnelActive)
-        ? [UIColor systemOrangeColor]
-        : (shielded ? [UIColor colorWithRed:0.10 green:0.15 blue:0.34 alpha:1.0] : [UIColor systemGrayColor]);
+    UIColor *logoColor = self.craneEditsDesync
+        ? [UIColor systemRedColor]
+        : ((shielded && !self.tunnelActive)
+            ? [UIColor systemOrangeColor]
+            : (shielded ? [UIColor colorWithRed:0.10 green:0.15 blue:0.34 alpha:1.0] : [UIColor systemGrayColor]));
 
     UIImageView *ghostView = [[UIImageView alloc] initWithFrame:CGRectMake(16, 18, 50, 50)];
     ghostView.image = renderGhostLogoIcon(CGSizeMake(50, 50), logoColor);
@@ -985,7 +1084,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     subLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     subLbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightRegular];
     subLbl.textColor = [UIColor secondaryLabelColor];
-    subLbl.text = @"v2.4.0 • Blindaje Pasivo 100% Local";
+    subLbl.text = @"v2.5.0 • Blindaje Pasivo + Espejo Edits";
     [card addSubview:subLbl];
 
     UILabel *pill = [[UILabel alloc] initWithFrame:CGRectMake(78, 57, card.bounds.size.width - 92, 18)];
@@ -994,6 +1093,9 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     if (self.isScanning) {
         pill.textColor = [UIColor secondaryLabelColor];
         pill.text = @"Sincronizando contenedores con Crane...";
+    } else if (self.craneEditsDesync) {
+        pill.textColor = [UIColor systemRedColor];
+        pill.text = [NSString stringWithFormat:@"▲ Desincronía Crane: IG (%@) ≠ Edits (%@)", self.igActiveCraneName, self.editsActiveCraneName];
     } else if (shielded && self.tunnelActive) {
         pill.textColor = [UIColor systemGreenColor];
         pill.text = [NSString stringWithFormat:@"● %lu cuenta(s) activas • Túnel %@", (unsigned long)activeCount, [self.tunnelInterfaceName uppercaseString]];
@@ -1074,24 +1176,32 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         }
 
         NSMutableDictionary *igCraneMap = [NSMutableDictionary dictionary];
+        NSMutableDictionary *editsCraneMap = [NSMutableDictionary dictionary];
         NSMutableDictionary *rdCraneMap = [NSMutableDictionary dictionary];
         for (NSDictionary *src in craneSources) {
-            extractCraneConfigForBundle(src, @"com.burbn.instagram", igCraneMap);
-            extractCraneConfigForBundle(src, @"com.reddit.Reddit", rdCraneMap);
+            extractCraneConfigForBundle(src, BUNDLE_ID_INSTAGRAM, igCraneMap);
+            extractCraneConfigForBundle(src, BUNDLE_ID_EDITS, editsCraneMap);
+            extractCraneConfigForBundle(src, BUNDLE_ID_REDDIT, rdCraneMap);
         }
 
         NSString *igActiveID = igCraneMap[@"__ACTIVE_ID__"];
+        NSString *editsActiveID = editsCraneMap[@"__ACTIVE_ID__"];
         NSString *rdActiveID = rdCraneMap[@"__ACTIVE_ID__"];
         [igCraneMap removeObjectForKey:@"__ACTIVE_ID__"];
+        [editsCraneMap removeObjectForKey:@"__ACTIVE_ID__"];
         [rdCraneMap removeObjectForKey:@"__ACTIVE_ID__"];
 
         BOOL igHasCrane = (igCraneMap.count > 0 || igActiveID.length > 0);
+        BOOL editsHasCrane = (editsCraneMap.count > 0 || editsActiveID.length > 0);
         BOOL rdHasCrane = (rdCraneMap.count > 0 || rdActiveID.length > 0);
 
         NSMutableArray *igList = [NSMutableArray array];
         NSMutableArray *rdList = [NSMutableArray array];
+        NSMutableArray *editsList = [NSMutableArray array];
+        NSMutableDictionary *editsByName = [NSMutableDictionary dictionary];
         NSMutableSet *seenIG = [NSMutableSet set];
         NSMutableSet *seenRD = [NSMutableSet set];
+        NSMutableSet *seenEdits = [NSMutableSet set];
 
         NSString *appsDir = @"/var/mobile/Containers/Data/Application";
         NSArray *uuids = [fm contentsOfDirectoryAtPath:appsDir error:nil];
@@ -1103,14 +1213,14 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             if (![meta isKindOfClass:[NSDictionary class]]) continue;
 
             NSString *mcmID = meta[@"MCMMetadataIdentifier"] ?: @"";
-            BOOL isIG = ([mcmID caseInsensitiveCompare:@"com.burbn.instagram"] == NSOrderedSame);
-            BOOL isRD = ([mcmID caseInsensitiveCompare:@"com.reddit.Reddit"] == NSOrderedSame);
-            if (!isIG && !isRD) continue;
+            BOOL isIG = ([mcmID caseInsensitiveCompare:BUNDLE_ID_INSTAGRAM] == NSOrderedSame);
+            BOOL isEdits = ([mcmID caseInsensitiveCompare:BUNDLE_ID_EDITS] == NSOrderedSame);
+            BOOL isRD = ([mcmID caseInsensitiveCompare:BUNDLE_ID_REDDIT] == NSOrderedSame);
+            if (!isIG && !isEdits && !isRD) continue;
 
-            NSString *bundleID = isIG ? @"com.burbn.instagram" : @"com.reddit.Reddit";
-            NSMutableDictionary *craneMap = isIG ? igCraneMap : rdCraneMap;
-            NSMutableArray *targetList = isIG ? igList : rdList;
-            NSMutableSet *seenKeys = isIG ? seenIG : seenRD;
+            NSString *bundleID = isIG ? BUNDLE_ID_INSTAGRAM : (isEdits ? BUNDLE_ID_EDITS : BUNDLE_ID_REDDIT);
+            NSMutableDictionary *craneMap = isIG ? igCraneMap : (isEdits ? editsCraneMap : rdCraneMap);
+            NSMutableSet *seenKeys = isIG ? seenIG : (isEdits ? seenEdits : seenRD);
 
             NSString *craneID = nil;
             NSString *detectedName = nil;
@@ -1188,17 +1298,30 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
                 continue;
             }
 
-            NSMutableDictionary *prof = buildOrMergeProfile(workingState, workingByUUID, bundleID, folderUUID, craneID, detectedName, fullPath);
             [seenKeys addObject:[folderUUID lowercaseString]];
             [seenKeys addObject:[craneID lowercaseString]];
             if (mcmUUID.length > 0) [seenKeys addObject:[mcmUUID lowercaseString]];
             [seenKeys addObject:[detectedName lowercaseString]];
-            [targetList addObject:prof];
+
+            if (isEdits) {
+                NSDictionary *eMeta = @{
+                    @"uuid": folderUUID,
+                    @"craneID": craneID,
+                    @"name": detectedName,
+                    @"path": fullPath
+                };
+                editsByName[[detectedName lowercaseString]] = eMeta;
+                [editsList addObject:eMeta];
+            } else {
+                NSMutableArray *targetList = isIG ? igList : rdList;
+                NSMutableDictionary *prof = buildOrMergeProfile(workingState, workingByUUID, bundleID, folderUUID, craneID, detectedName, fullPath);
+                [targetList addObject:prof];
+            }
         }
 
-        // Incluir contenedores registrados en Crane sin carpeta fisica aun
-        for (NSString *bID in @[@"com.burbn.instagram", @"com.reddit.Reddit"]) {
-            BOOL isIG = [bID isEqualToString:@"com.burbn.instagram"];
+        // Contenedores registrados en Crane sin carpeta fisica aun (IG y Reddit)
+        for (NSString *bID in @[BUNDLE_ID_INSTAGRAM, BUNDLE_ID_REDDIT]) {
+            BOOL isIG = [bID isEqualToString:BUNDLE_ID_INSTAGRAM];
             if (!(isIG ? igHasCrane : rdHasCrane)) continue;
 
             NSMutableDictionary *craneMap = isIG ? igCraneMap : rdCraneMap;
@@ -1219,6 +1342,28 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             }
         }
 
+        // Contenedores registrados en Crane para Edits sin carpeta fisica aun
+        if (editsHasCrane) {
+            for (NSString *cKey in editsCraneMap) {
+                NSDictionary *cEntry = editsCraneMap[cKey];
+                NSString *cID = [cEntry isKindOfClass:[NSDictionary class]] ? (cEntry[@"id"] ?: cKey) : cKey;
+                NSString *cName = [cEntry isKindOfClass:[NSDictionary class]] ? (cEntry[@"name"] ?: cID) : [cEntry description];
+                if (cName.length == 0) continue;
+                if ([seenEdits containsObject:[cID lowercaseString]] || [seenEdits containsObject:[cName lowercaseString]]) continue;
+
+                NSDictionary *eMeta = @{
+                    @"uuid": cID,
+                    @"craneID": cID,
+                    @"name": cName,
+                    @"path": @""
+                };
+                editsByName[[cName lowercaseString]] = eMeta;
+                [editsList addObject:eMeta];
+                [seenEdits addObject:[cID lowercaseString]];
+                [seenEdits addObject:[cName lowercaseString]];
+            }
+        }
+
         NSComparator sortBlock = ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
             NSString *na = a[@"containerName"] ?: @"";
             NSString *nb = b[@"containerName"] ?: @"";
@@ -1229,13 +1374,26 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         [igList sortUsingComparator:sortBlock];
         [rdList sortUsingComparator:sortBlock];
 
+        // Propagar en espejo el perfil de cada contenedor de Instagram hacia su homonimo de Edits
+        for (NSDictionary *igProf in igList) {
+            syncMirroredEditsPlistForIGProfile(igProf, editsByName);
+        }
+
         NSMutableDictionary *activeMap = [workingState[@"activeInCrane"] isKindOfClass:[NSDictionary class]]
             ? [workingState[@"activeInCrane"] mutableCopy]
             : [NSMutableDictionary dictionary];
-        if (igActiveID.length > 0) activeMap[@"com.burbn.instagram"] = igActiveID;
-        if (rdActiveID.length > 0) activeMap[@"com.reddit.Reddit"] = rdActiveID;
+        if (igActiveID.length > 0) activeMap[BUNDLE_ID_INSTAGRAM] = igActiveID;
+        if (editsActiveID.length > 0) activeMap[BUNDLE_ID_EDITS] = editsActiveID;
+        if (rdActiveID.length > 0) activeMap[BUNDLE_ID_REDDIT] = rdActiveID;
         workingState[@"activeInCrane"] = activeMap;
         workingState[@"schemaVersion"] = @(CURRENT_SCHEMA_VERSION);
+
+        NSString *igActiveName = resolveReadableNameForCraneActiveID(igActiveID, igList, igCraneMap);
+        NSString *editsActiveName = resolveReadableNameForCraneActiveID(editsActiveID, editsList, editsCraneMap);
+        BOOL desync = (editsList.count > 0 &&
+                       igActiveName.length > 0 &&
+                       editsActiveName.length > 0 &&
+                       [igActiveName caseInsensitiveCompare:editsActiveName] != NSOrderedSame);
 
         writeGlobalStateSafely(workingState);
 
@@ -1248,6 +1406,11 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             strongSelf.state = workingState;
             strongSelf.igContainersList = igList;
             strongSelf.redditContainersList = rdList;
+            strongSelf.editsContainersByName = editsByName;
+            strongSelf.editsContainerCount = editsList.count;
+            strongSelf.igActiveCraneName = igActiveName ?: @"";
+            strongSelf.editsActiveCraneName = editsActiveName ?: @"";
+            strongSelf.craneEditsDesync = desync;
             strongSelf.isScanning = NO;
             strongSelf.tableView.tableHeaderView = [strongSelf buildHeaderBannerView];
             [strongSelf.tableView reloadData];
@@ -1267,13 +1430,14 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         : [NSMutableDictionary dictionary];
 
     NSArray *groups = @[
-        @[@(igOn), self.igContainersList ?: @[]],
-        @[@(rdOn), self.redditContainersList ?: @[]]
+        @[@(igOn), @(YES), self.igContainersList ?: @[]],
+        @[@(rdOn), @(NO), self.redditContainersList ?: @[]]
     ];
 
     for (NSArray *grp in groups) {
         BOOL appOn = [grp[0] boolValue];
-        NSMutableArray *list = grp[1];
+        BOOL isIGGroup = [grp[1] boolValue];
+        NSMutableArray *list = grp[2];
         if (![list isKindOfClass:[NSMutableArray class]]) continue;
 
         for (NSUInteger i = 0; i < list.count; i++) {
@@ -1291,6 +1455,9 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             NSString *u = prof[@"containerUUID"];
             if (u.length > 0) byUUID[u] = prof;
             writeContainerLocalPlistSafely(prof);
+            if (isIGGroup) {
+                syncMirroredEditsPlistForIGProfile(prof, self.editsContainersByName);
+            }
         }
     }
 
@@ -1311,11 +1478,10 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 - (void)saveProfile:(NSMutableDictionary *)profile forUUID:(NSString *)uuid killBundle:(NSString *)bundleID {
     if (!profile || uuid.length == 0) return;
 
-    NSString *bID = bundleID ?: (profile[@"bundleID"] ?: @"com.burbn.instagram");
+    NSString *bID = bundleID ?: (profile[@"bundleID"] ?: BUNDLE_ID_INSTAGRAM);
+    BOOL isIG = [bID isEqualToString:BUNDLE_ID_INSTAGRAM];
     BOOL masterOn = [self.state[@"masterEnabled"] boolValue];
-    BOOL appOn = [bID isEqualToString:@"com.burbn.instagram"]
-        ? [self.state[@"enableIG"] boolValue]
-        : [self.state[@"enableReddit"] boolValue];
+    BOOL appOn = isIG ? [self.state[@"enableIG"] boolValue] : [self.state[@"enableReddit"] boolValue];
     BOOL contOn = [profile[@"enabled"] boolValue];
 
     profile[@"containerUUID"] = uuid;
@@ -1325,7 +1491,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     profile[@"effectiveShieldActive"] = @(masterOn && appOn && contOn);
     profile[@"showDebugBadge"] = self.state[@"showDebugBadge"] ?: @NO;
 
-    NSMutableArray *list = [bID isEqualToString:@"com.burbn.instagram"] ? self.igContainersList : self.redditContainersList;
+    NSMutableArray *list = isIG ? self.igContainersList : self.redditContainersList;
     for (NSUInteger i = 0; i < list.count; i++) {
         if ([list[i][@"containerUUID"] isEqualToString:uuid]) {
             list[i] = profile;
@@ -1340,17 +1506,20 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     self.state[@"containersByUUID"] = byUUID;
 
     writeContainerLocalPlistSafely(profile);
+    if (isIG) {
+        syncMirroredEditsPlistForIGProfile(profile, self.editsContainersByName);
+    }
     writeGlobalStateSafely(self.state);
 
     if (bundleID.length > 0) {
-        killAppProcessAsync([bundleID isEqualToString:@"com.burbn.instagram"] ? @"Instagram" : @"Reddit");
+        killBundleProcessesAsync(bundleID);
     }
 }
 
 - (void)setContainer:(NSString *)targetUUID enabled:(BOOL)enabled inBundle:(NSString *)bundleID {
     if (!targetUUID || !bundleID) return;
     BOOL exclusive = [self.state[@"exclusiveMode"] boolValue];
-    NSMutableArray *list = [bundleID isEqualToString:@"com.burbn.instagram"] ? self.igContainersList : self.redditContainersList;
+    NSMutableArray *list = [bundleID isEqualToString:BUNDLE_ID_INSTAGRAM] ? self.igContainersList : self.redditContainersList;
 
     for (NSUInteger i = 0; i < list.count; i++) {
         NSMutableDictionary *p = [list[i] isKindOfClass:[NSMutableDictionary class]] ? list[i] : [list[i] mutableCopy];
@@ -1365,15 +1534,15 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     }
 
     [self syncAllContainerLocalPlists];
-    killAppProcessAsync([bundleID isEqualToString:@"com.burbn.instagram"] ? @"Instagram" : @"Reddit");
+    killBundleProcessesAsync(bundleID);
 }
 
 - (NSString *)enforceExclusiveModeNow {
     NSDictionary *activeMap = [self.state[@"activeInCrane"] isKindOfClass:[NSDictionary class]] ? self.state[@"activeInCrane"] : @{};
     NSMutableArray *kept = [NSMutableArray array];
 
-    for (NSString *bID in @[@"com.burbn.instagram", @"com.reddit.Reddit"]) {
-        BOOL isIG = [bID isEqualToString:@"com.burbn.instagram"];
+    for (NSString *bID in @[BUNDLE_ID_INSTAGRAM, BUNDLE_ID_REDDIT]) {
+        BOOL isIG = [bID isEqualToString:BUNDLE_ID_INSTAGRAM];
         NSMutableArray *list = isIG ? self.igContainersList : self.redditContainersList;
         if (list.count == 0) continue;
 
@@ -1381,11 +1550,14 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         NSString *chosenUUID = nil;
 
         for (NSDictionary *p in list) {
+            NSString *u = [p[@"containerUUID"] isKindOfClass:[NSString class]] ? p[@"containerUUID"] : @"";
+            NSString *cid = [p[@"craneIdentifier"] isKindOfClass:[NSString class]] ? p[@"craneIdentifier"] : @"";
+            NSString *name = [p[@"containerName"] isKindOfClass:[NSString class]] ? p[@"containerName"] : @"";
             if ([p[@"enabled"] boolValue] && preferredID.length > 0 &&
-                ([p[@"containerUUID"] caseInsensitiveCompare:preferredID] == NSOrderedSame ||
-                 [p[@"craneIdentifier"] caseInsensitiveCompare:preferredID] == NSOrderedSame ||
-                 [p[@"containerName"] caseInsensitiveCompare:preferredID] == NSOrderedSame)) {
-                chosenUUID = p[@"containerUUID"];
+                ((u.length > 0 && [u caseInsensitiveCompare:preferredID] == NSOrderedSame) ||
+                 (cid.length > 0 && [cid caseInsensitiveCompare:preferredID] == NSOrderedSame) ||
+                 (name.length > 0 && [name caseInsensitiveCompare:preferredID] == NSOrderedSame))) {
+                chosenUUID = u;
                 break;
             }
         }
@@ -1416,18 +1588,22 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 #pragma mark - UITableViewDataSource
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 3;
+    return 4;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"CONTROL GENERAL";
     if (section == 1) return @"CONTENEDORES DE CRANE";
-    return @"AUDITORÍA LOCAL Y RED";
+    if (section == 2) return @"AUDITORÍA LOCAL Y ESPEJO";
+    return @"HIGIENE RÁPIDA";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 2) {
-        return @"Recomendado: en Choicy habilita únicamente Crane e IGFarmShield para Instagram y Reddit, y gestiona el proxy con Shadowrocket.";
+        return @"Para vincular Edits, crea en Crane un contenedor para Edits con el mismo nombre exacto que en Instagram y activa Choicy (Allow: Crane + IGFarmShield) en ambas apps.";
+    }
+    if (section == 3) {
+        return @"Limpia el portapapeles y cierra los procesos antes de cambiar de cuenta o rotar el proxy. No modifica cachés internas ni cierra sesiones.";
     }
     return nil;
 }
@@ -1435,7 +1611,8 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 3;
     if (section == 1) return 2;
-    return 3;
+    if (section == 2) return 4;
+    return 1;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1499,7 +1676,9 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 
         cell.imageView.image = settingsBadgeIcon(isIG ? @"camera.fill" : @"bubble.left.and.bubble.right.fill",
                                                  isIG ? [UIColor systemPinkColor] : [UIColor systemOrangeColor]);
-        cell.textLabel.text = [NSString stringWithFormat:@"%@ (%lu)", isIG ? @"Instagram" : @"Reddit", (unsigned long)list.count];
+        cell.textLabel.text = isIG
+            ? [NSString stringWithFormat:@"Instagram + Edits (%lu)", (unsigned long)list.count]
+            : [NSString stringWithFormat:@"Reddit (%lu)", (unsigned long)list.count];
 
         NSUInteger onCount = 0;
         NSString *lastActiveName = @"Default";
@@ -1518,39 +1697,70 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             cell.detailTextLabel.text = @"En pausa";
         } else {
             cell.detailTextLabel.textColor = [UIColor systemGreenColor];
-            cell.detailTextLabel.text = (onCount == 1)
+            NSString *baseStatus = (onCount == 1)
                 ? [NSString stringWithFormat:@"Protegido: %@", lastActiveName]
                 : [NSString stringWithFormat:@"%lu contenedores protegidos", (unsigned long)onCount];
+            if (isIG && self.editsContainerCount > 0) {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %lu espejo(s) Edits", baseStatus, (unsigned long)[self mirroredEditsPairedCount]];
+            } else {
+                cell.detailTextLabel.text = baseStatus;
+            }
         }
         return cell;
     }
 
-    // Sección 2: Auditoría Local y Red
-    if (indexPath.row == 0) {
-        cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.imageView.image = settingsBadgeIcon(@"network", self.tunnelActive ? [UIColor systemGreenColor] : [UIColor systemOrangeColor]);
-        cell.textLabel.text = @"Túnel Proxy (Shadowrocket)";
-        cell.detailTextLabel.textColor = self.tunnelActive ? [UIColor systemGreenColor] : [UIColor systemOrangeColor];
-        cell.detailTextLabel.text = self.tunnelActive
-            ? [NSString stringWithFormat:@"Conectado (%@ • %@) — Toca para revalidar", self.tunnelInterfaceName, self.tunnelLocalIP]
-            : @"No detectado — Enciende Shadowrocket antes de operar o auditar IP";
-    } else if (indexPath.row == 1) {
-        NSArray<NSString *> *conflicts = scanAllContainerIPCollisions(self.state);
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.imageView.image = settingsBadgeIcon(conflicts.count > 0 ? @"exclamationmark.triangle.fill" : @"checkmark.shield.fill",
-                                                 conflicts.count > 0 ? [UIColor systemRedColor] : [UIColor systemGreenColor]);
-        cell.textLabel.text = @"Auditoría de Colisiones (Local)";
-        cell.detailTextLabel.textColor = conflicts.count > 0 ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
-        cell.detailTextLabel.text = conflicts.count > 0
-            ? [NSString stringWithFormat:@"%lu IP(s) repetidas entre contenedores — Toca para ver", (unsigned long)conflicts.count]
-            : @"Sin IPs repetidas entre contenedores auditados";
-    } else {
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        cell.imageView.image = settingsBadgeIcon(@"shield.lefthalf.filled", [UIColor systemBlueColor]);
-        cell.textLabel.text = @"Arquitectura de Blindaje";
-        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-        cell.detailTextLabel.text = @"Qué cubre IGFarmShield y qué delegan Choicy, Crane y Shadowrocket";
+    if (indexPath.section == 2) {
+        if (indexPath.row == 0) {
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.imageView.image = settingsBadgeIcon(@"network", self.tunnelActive ? [UIColor systemGreenColor] : [UIColor systemOrangeColor]);
+            cell.textLabel.text = @"Túnel Proxy (Shadowrocket)";
+            cell.detailTextLabel.textColor = self.tunnelActive ? [UIColor systemGreenColor] : [UIColor systemOrangeColor];
+            cell.detailTextLabel.text = self.tunnelActive
+                ? [NSString stringWithFormat:@"Conectado (%@ • %@) — Toca para revalidar", self.tunnelInterfaceName, self.tunnelLocalIP]
+                : @"No detectado — Enciende Shadowrocket antes de operar o auditar IP";
+        } else if (indexPath.row == 1) {
+            NSUInteger paired = [self mirroredEditsPairedCount];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.imageView.image = settingsBadgeIcon(self.craneEditsDesync ? @"exclamationmark.triangle.fill" : @"link",
+                                                     self.craneEditsDesync ? [UIColor systemRedColor] : (paired > 0 ? [UIColor systemPurpleColor] : [UIColor systemGrayColor]));
+            cell.textLabel.text = @"Espejo Edits ↔ Instagram";
+            if (self.craneEditsDesync) {
+                cell.detailTextLabel.textColor = [UIColor systemRedColor];
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"Desincronía en Crane: IG=%@ vs Edits=%@", self.igActiveCraneName, self.editsActiveCraneName];
+            } else if (self.editsContainerCount == 0) {
+                cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+                cell.detailTextLabel.text = @"Sin contenedores de Edits detectados en Crane";
+            } else {
+                cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu/%lu contenedor(es) emparejados por nombre", (unsigned long)paired, (unsigned long)self.editsContainerCount];
+            }
+        } else if (indexPath.row == 2) {
+            NSArray<NSString *> *conflicts = scanAllContainerIPCollisions(self.state);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.imageView.image = settingsBadgeIcon(conflicts.count > 0 ? @"exclamationmark.triangle.fill" : @"checkmark.shield.fill",
+                                                     conflicts.count > 0 ? [UIColor systemRedColor] : [UIColor systemGreenColor]);
+            cell.textLabel.text = @"Auditoría de Colisiones (Local)";
+            cell.detailTextLabel.textColor = conflicts.count > 0 ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
+            cell.detailTextLabel.text = conflicts.count > 0
+                ? [NSString stringWithFormat:@"%lu IP(s) repetidas entre contenedores — Toca para ver", (unsigned long)conflicts.count]
+                : @"Sin IPs repetidas entre contenedores auditados";
+        } else {
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.imageView.image = settingsBadgeIcon(@"shield.lefthalf.filled", [UIColor systemBlueColor]);
+            cell.textLabel.text = @"Arquitectura de Blindaje";
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.detailTextLabel.text = @"Qué cubre IGFarmShield y qué delegan Choicy, Crane y Shadowrocket";
+        }
+        return cell;
     }
+
+    // Sección 3: Higiene rápida segura
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.imageView.image = settingsBadgeIcon(@"doc.on.clipboard.fill", [UIColor systemRedColor]);
+    cell.textLabel.textColor = [UIColor systemRedColor];
+    cell.textLabel.text = @"Vaciar Portapapeles y Cerrar Apps";
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.detailTextLabel.text = @"Borra el portapapeles y cierra Instagram, Edits y Reddit sin tocar sesiones";
     return cell;
 }
 
@@ -1561,16 +1771,14 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     if (sender.tag == 10) {
         self.state[@"masterEnabled"] = @(isOn);
         [self syncAllContainerLocalPlists];
-        killAppProcessAsync(@"Instagram");
-        killAppProcessAsync(@"Reddit");
+        killAllManagedAppsAsync(nil);
         self.tableView.tableHeaderView = [self buildHeaderBannerView];
         [self.tableView reloadData];
     } else if (sender.tag == 11) {
         self.state[@"exclusiveMode"] = @(isOn);
         if (isOn) {
             NSString *kept = [self enforceExclusiveModeNow];
-            killAppProcessAsync(@"Instagram");
-            killAppProcessAsync(@"Reddit");
+            killAllManagedAppsAsync(nil);
             self.tableView.tableHeaderView = [self buildHeaderBannerView];
             [self.tableView reloadData];
 
@@ -1586,10 +1794,71 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     } else if (sender.tag == 12) {
         self.state[@"showDebugBadge"] = @(isOn);
         [self syncAllContainerLocalPlists];
-        killAppProcessAsync(@"Instagram");
-        killAppProcessAsync(@"Reddit");
+        killAllManagedAppsAsync(nil);
         [self.tableView reloadData];
     }
+}
+
+- (void)presentEditsMirrorReport {
+    NSMutableArray<NSString *> *pairedLines = [NSMutableArray array];
+    NSMutableArray<NSString *> *unpairedEdits = [NSMutableArray array];
+    NSMutableSet<NSString *> *igNamesLower = [NSMutableSet set];
+
+    for (NSDictionary *ig in self.igContainersList) {
+        NSString *n = ig[@"containerName"] ?: @"Default";
+        [igNamesLower addObject:[n lowercaseString]];
+        if ([self hasMirroredEditsForContainerName:n]) {
+            [pairedLines addObject:[NSString stringWithFormat:@"• %@ ↔ Edits (%@)", n, ig[@"timeZone"] ?: @"America/New_York"]];
+        }
+    }
+
+    for (NSString *k in self.editsContainersByName) {
+        if (![igNamesLower containsObject:k]) {
+            NSDictionary *eMeta = self.editsContainersByName[k];
+            [unpairedEdits addObject:[NSString stringWithFormat:@"• %@", eMeta[@"name"] ?: k]];
+        }
+    }
+
+    NSMutableString *msg = [NSMutableString string];
+    if (self.craneEditsDesync) {
+        [msg appendFormat:@"⚠️ ALERTA DE DESINCRONÍA EN CRANE:\nInstagram activo: %@\nEdits activo: %@\nIguala ambos en Crane antes de abrir Edits.\n\n",
+         self.igActiveCraneName, self.editsActiveCraneName];
+    } else if (self.igActiveCraneName.length > 0 && self.editsActiveCraneName.length > 0) {
+        [msg appendFormat:@"Crane alineado en: %@\n\n", self.igActiveCraneName];
+    }
+
+    if (pairedLines.count > 0) {
+        [msg appendFormat:@"Vinculados en espejo (%lu):\n%@", (unsigned long)pairedLines.count, [pairedLines componentsJoinedByString:@"\n"]];
+    } else {
+        [msg appendString:@"Aún no hay contenedores emparejados.\nCrea en Crane un contenedor de Edits con el mismo nombre exacto que en Instagram."];
+    }
+
+    if (unpairedEdits.count > 0) {
+        [msg appendFormat:@"\n\nContenedores de Edits sin par en Instagram:\n%@", [unpairedEdits componentsJoinedByString:@"\n"]];
+    }
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Espejo Edits ↔ Instagram" message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)performSafeClipboardAndAppClose {
+    NSUInteger itemsCount = [UIPasteboard generalPasteboard].items.count;
+    [UIPasteboard generalPasteboard].items = @[];
+
+    __weak typeof(self) weakSelf = self;
+    killAllManagedAppsAsync(^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        NSString *msg = [NSString stringWithFormat:
+            @"• Portapapeles vaciado (%lu ítem(s) eliminados).\n"
+            @"• Procesos cerrados: Instagram, Edits y Reddit.\n"
+            @"• Tus sesiones y datos de Crane permanecen intactos.",
+            (unsigned long)itemsCount];
+        UIAlertController *done = [UIAlertController alertControllerWithTitle:@"Limpieza Segura Completada" message:msg preferredStyle:UIAlertControllerStyleAlert];
+        [done addAction:[UIAlertAction actionWithTitle:@"Listo" style:UIAlertActionStyleDefault handler:nil]];
+        [strongSelf presentViewController:done animated:YES completion:nil];
+    });
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -1600,12 +1869,12 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         IGFarmAppContainersController *appVC = [[IGFarmAppContainersController alloc] init];
         appVC.parentRoot = self;
         if (indexPath.row == 0) {
-            appVC.bundleID = @"com.burbn.instagram";
-            appVC.appTitle = @"Instagram";
+            appVC.bundleID = BUNDLE_ID_INSTAGRAM;
+            appVC.appTitle = @"Instagram + Edits";
             appVC.appStateKey = @"enableIG";
             appVC.containers = self.igContainersList;
         } else {
-            appVC.bundleID = @"com.reddit.Reddit";
+            appVC.bundleID = BUNDLE_ID_REDDIT;
             appVC.appTitle = @"Reddit";
             appVC.appStateKey = @"enableReddit";
             appVC.containers = self.redditContainersList;
@@ -1618,6 +1887,8 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         if (indexPath.row == 0) {
             [self refreshAllAsyncWithCompletion:nil];
         } else if (indexPath.row == 1) {
+            [self presentEditsMirrorReport];
+        } else if (indexPath.row == 2) {
             NSArray<NSString *> *conflicts = scanAllContainerIPCollisions(self.state);
             NSString *title = conflicts.count > 0 ? @"Colisiones de IP Detectadas" : @"Sin Colisiones de IP";
             NSString *msg = conflicts.count > 0
@@ -1626,17 +1897,29 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
             [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleDefault handler:nil]];
             [self presentViewController:ac animated:YES completion:nil];
-        } else if (indexPath.row == 2) {
+        } else if (indexPath.row == 3) {
             NSString *msg =
                 @"Cada capa cumple un rol sin pisarse:\n\n"
-                @"1. Crane: Aísla datos, Keychain e IDFV por contenedor.\n\n"
-                @"2. Choicy: Bloquea la inyección de tweaks innecesarios (permite solo Crane e IGFarmShield).\n\n"
+                @"1. Crane: Aísla datos, Keychain e IDFV por contenedor en Instagram, Edits y Reddit.\n\n"
+                @"2. Choicy: Bloquea tweaks innecesarios (Allow: únicamente Crane e IGFarmShield).\n\n"
                 @"3. Shadowrocket: Gestiona el túnel VPN/Proxy y el enrutamiento real de red.\n\n"
-                @"4. IGFarmShield v2.4 (Local): Mantiene coherencia C/ObjC en BootSessionUUID, boottime/uptime, hostname, zona horaria (TZ + CFTimeZone + NSTimeZone), idioma, sensores y auditoría local de colisiones de IP.";
+                @"4. IGFarmShield v2.5: Mantiene coherencia C/CF/ObjC en BootSessionUUID, boottime/uptime, hostname, zona horaria, idioma y sensores, replicando en espejo cada cuenta de Instagram hacia su contenedor homónimo de Edits.";
             UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Arquitectura de Blindaje" message:msg preferredStyle:UIAlertControllerStyleAlert];
             [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleDefault handler:nil]];
             [self presentViewController:ac animated:YES completion:nil];
         }
+        return;
+    }
+
+    if (indexPath.section == 3) {
+        UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Vaciar Portapapeles y Cerrar Apps"
+                                                                         message:@"Se vaciará el portapapeles del sistema y se cerrarán Instagram, Edits y Reddit para cambiar de contenedor sin residuos."
+                                                                  preferredStyle:UIAlertControllerStyleAlert];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Ejecutar" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+            [self performSafeClipboardAndAppClose];
+        }]];
+        [self presentViewController:confirm animated:YES completion:nil];
     }
 }
 
@@ -1672,7 +1955,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 }
 
 - (void)reloadContainersReference {
-    self.containers = [self.bundleID isEqualToString:@"com.burbn.instagram"]
+    self.containers = [self.bundleID isEqualToString:BUNDLE_ID_INSTAGRAM]
         ? self.parentRoot.igContainersList
         : self.parentRoot.redditContainersList;
 }
@@ -1700,7 +1983,9 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1) {
-        return @"Para crear o borrar contenedores físicamente hazlo desde Crane y desliza hacia abajo aquí para actualizar la lista.";
+        return [self.bundleID isEqualToString:BUNDLE_ID_INSTAGRAM]
+            ? @"Los cambios que hagas en cada cuenta se replican automáticamente a su contenedor homónimo de Edits. Crea o borra contenedores desde Crane y desliza hacia abajo para actualizar."
+            : @"Para crear o borrar contenedores físicamente hazlo desde Crane y desliza hacia abajo aquí para actualizar la lista.";
     }
     return nil;
 }
@@ -1713,6 +1998,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL masterOn = [self.parentRoot.state[@"masterEnabled"] boolValue];
     BOOL appOn = [self.parentRoot.state[self.appStateKey] boolValue];
+    BOOL isIG = [self.bundleID isEqualToString:BUNDLE_ID_INSTAGRAM];
 
     if (indexPath.section == 0) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AppMasterCell"];
@@ -1768,16 +2054,21 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     BOOL effectiveOn = (masterOn && appOn && contOn);
 
     NSDictionary *activeMap = self.parentRoot.state[@"activeInCrane"];
-    NSString *activeID = activeMap[self.bundleID];
+    NSString *activeID = [activeMap[self.bundleID] isKindOfClass:[NSString class]] ? activeMap[self.bundleID] : @"";
     BOOL isCurrentInCrane = (activeID.length > 0 &&
                              ([activeID caseInsensitiveCompare:uuid] == NSOrderedSame ||
                               [activeID caseInsensitiveCompare:craneID] == NSOrderedSame ||
                               [activeID caseInsensitiveCompare:cName] == NSOrderedSame));
+    BOOL hasEditsMirror = isIG && [self.parentRoot hasMirroredEditsForContainerName:cName];
 
     cell.imageView.image = settingsBadgeIcon(isCurrentInCrane ? @"checkmark.circle.fill" : @"shippingbox.fill",
                                              effectiveOn ? [UIColor systemBlueColor] : [UIColor systemGrayColor]);
     cell.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
-    cell.textLabel.text = isCurrentInCrane ? [NSString stringWithFormat:@"%@ • Activo en Crane", cName] : cName;
+
+    NSMutableString *titleStr = [NSMutableString stringWithString:cName];
+    if (isCurrentInCrane) [titleStr appendString:@" • Activo"];
+    if (hasEditsMirror) [titleStr appendString:@" • Edits"];
+    cell.textLabel.text = titleStr;
 
     NSString *tz = prof[@"timeZone"] ?: @"America/New_York";
     NSString *loc = prof[@"localeID"] ?: @"en_US";
@@ -1812,7 +2103,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     triggerHaptic();
     self.parentRoot.state[self.appStateKey] = @(sender.isOn);
     [self.parentRoot syncAllContainerLocalPlists];
-    killAppProcessAsync([self.bundleID isEqualToString:@"com.burbn.instagram"] ? @"Instagram" : @"Reddit");
+    killBundleProcessesAsync(self.bundleID);
     [self.tableView reloadData];
 }
 
@@ -1843,7 +2134,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 @end
 
 // ============================================================================
-// 3. DETALLE Y PERFIL DEL CONTENEDOR (AUDITORIA LOCAL)
+// 3. DETALLE Y PERFIL DEL CONTENEDOR (AUDITORIA LOCAL + ESPEJO EDITS)
 // ============================================================================
 @implementation IGFarmContainerDetailController
 
@@ -1904,6 +2195,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL contOn = [self.profile[@"enabled"] boolValue];
+    BOOL isIG = [self.bundleID isEqualToString:BUNDLE_ID_INSTAGRAM];
 
     if (indexPath.section == 0 && indexPath.row == 0) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DetailMainSwitch"];
@@ -2019,11 +2311,20 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         }
 
         if (indexPath.row == 0) {
+            NSString *cName = self.profile[@"containerName"] ?: @"Default";
+            BOOL hasEdits = isIG && [self.parentRoot hasMirroredEditsForContainerName:cName];
             cell.textLabel.text = @"Contenedor Crane";
             cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"Nombre: %@\nID:     %@\nIDFV:   Gestionado nativamente por Crane",
-                                         self.profile[@"containerName"] ?: @"Default",
-                                         self.profile[@"craneIdentifier"] ?: self.containerUUID];
+            if (isIG) {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"Nombre: %@\nID:     %@\nIDFV:   Gestionado nativamente por Crane\nEdits:  %@",
+                                             cName,
+                                             self.profile[@"craneIdentifier"] ?: self.containerUUID,
+                                             hasEdits ? @"Vinculado en espejo (mismo perfil)" : @"Sin contenedor homónimo en Crane"];
+            } else {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"Nombre: %@\nID:     %@\nIDFV:   Gestionado nativamente por Crane",
+                                             cName,
+                                             self.profile[@"craneIdentifier"] ?: self.containerUUID];
+            }
         } else if (indexPath.row == 1) {
             BOOL on = [self isModOn:@"spoofIDs"];
             cell.textLabel.text = @"Arranque y Hostname";
