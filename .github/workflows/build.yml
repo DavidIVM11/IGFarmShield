@@ -30,12 +30,12 @@ jobs:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 15
 
-    env:
-      THEOS: ${{ runner.temp }}/theos
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set Theos path
+        run: echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
 
       - name: Cache Theos and iOS 16.5 SDK
         id: cache-theos
