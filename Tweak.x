@@ -30,7 +30,10 @@ void MSHookFunction(void *symbol, void *replace, void **result);
 #define GLOBAL_STATE_PLIST @"/var/jb/var/mobile/Library/Preferences/com.ivm.igfarmshield.state.plist"
 #define MIRROR_STATE_PLIST @"/var/jb/Library/Application Support/IGFarmShield/state_mirror.plist"
 #define LOCAL_PROFILE_FILENAME @".igshield_container.plist"
-#define CURRENT_SCHEMA_VERSION 40
+#define BUNDLE_ID_INSTAGRAM @"com.burbn.instagram"
+#define BUNDLE_ID_EDITS @"com.burbn.basel"
+#define BUNDLE_ID_REDDIT @"com.reddit.Reddit"
+#define CURRENT_SCHEMA_VERSION 41
 
 // ============================================================================
 // ESTADO INMUTABLE EN RAM (SINCRONIZADO CON BARRERA ATOMICA ARM64)
@@ -42,6 +45,7 @@ static BOOL s_spoofLocation = NO;
 static BOOL s_spoofHardware = NO;
 static BOOL s_spoofSecurity = NO;
 static BOOL s_showDebugBadge = NO;
+static BOOL s_isEditsProcess = NO;
 
 static NSMutableDictionary *s_liveProfile = nil;
 static NSTimeInterval s_sessionStartEpoch = 0;
@@ -119,6 +123,12 @@ static BOOL isOwnConfigPath(NSString *path) {
     return ([path rangeOfString:LOCAL_PROFILE_FILENAME options:NSCaseInsensitiveSearch].location != NSNotFound);
 }
 
+static BOOL isInstagramFamilyBundle(NSString *bundleID) {
+    if (!bundleID) return NO;
+    return ([bundleID caseInsensitiveCompare:BUNDLE_ID_INSTAGRAM] == NSOrderedSame ||
+            [bundleID caseInsensitiveCompare:BUNDLE_ID_EDITS] == NSOrderedSame);
+}
+
 // ============================================================================
 // DETECCION PASIVA DEL CONTENEDOR DE CRANE
 // ============================================================================
@@ -184,6 +194,58 @@ static NSDictionary *resolveCraneIdentity(NSString *homePath, NSString *bundleID
     };
 }
 
+static NSDictionary *findMatchingSettingsEntry(NSDictionary *byUUID,
+                                               NSString *bundleID,
+                                               NSString *homePath,
+                                               NSString *keyUUID,
+                                               NSString *craneID,
+                                               NSString *craneName) {
+    if (![byUUID isKindOfClass:[NSDictionary class]] || byUUID.count == 0) return nil;
+
+    // En Edits (com.burbn.basel), la fuente de verdad es el perfil espejo de Instagram con el mismo nombre
+    if ([bundleID caseInsensitiveCompare:BUNDLE_ID_EDITS] == NSOrderedSame) {
+        for (NSString *existingKey in byUUID) {
+            NSDictionary *cand = byUUID[existingKey];
+            if (![cand isKindOfClass:[NSDictionary class]]) continue;
+            if (![cand[@"bundleID"] isKindOfClass:[NSString class]] ||
+                [cand[@"bundleID"] caseInsensitiveCompare:BUNDLE_ID_INSTAGRAM] != NSOrderedSame) continue;
+
+            NSString *candName = [cand[@"containerName"] isKindOfClass:[NSString class]] ? cand[@"containerName"] : @"";
+            NSString *candCraneID = [cand[@"craneIdentifier"] isKindOfClass:[NSString class]] ? cand[@"craneIdentifier"] : @"";
+
+            if (craneName.length > 0 && [candName caseInsensitiveCompare:craneName] == NSOrderedSame) {
+                return cand;
+            }
+            if (craneID.length > 0 && [craneID caseInsensitiveCompare:@"Default"] != NSOrderedSame &&
+                [candCraneID caseInsensitiveCompare:craneID] == NSOrderedSame) {
+                return cand;
+            }
+        }
+    }
+
+    if ([byUUID[keyUUID] isKindOfClass:[NSDictionary class]]) {
+        return byUUID[keyUUID];
+    }
+
+    for (NSString *existingKey in byUUID) {
+        NSDictionary *cand = byUUID[existingKey];
+        if (![cand isKindOfClass:[NSDictionary class]]) continue;
+        if (![cand[@"bundleID"] isKindOfClass:[NSString class]] ||
+            [cand[@"bundleID"] caseInsensitiveCompare:bundleID] != NSOrderedSame) continue;
+
+        NSString *candPath = [cand[@"path"] isKindOfClass:[NSString class]] ? cand[@"path"] : @"";
+        NSString *candCraneID = [cand[@"craneIdentifier"] isKindOfClass:[NSString class]] ? cand[@"craneIdentifier"] : @"";
+        NSString *candName = [cand[@"containerName"] isKindOfClass:[NSString class]] ? cand[@"containerName"] : @"";
+
+        if ([candPath isEqualToString:homePath] ||
+            (candCraneID.length > 0 && ![candCraneID isEqualToString:@"Default"] && [candCraneID caseInsensitiveCompare:craneID] == NSOrderedSame) ||
+            (craneName.length > 0 && ![craneName isEqualToString:@"Default"] && [candName caseInsensitiveCompare:craneName] == NSOrderedSame)) {
+            return cand;
+        }
+    }
+    return nil;
+}
+
 static void persistLocalProfileIfChanged(NSString *localPlistPath, NSDictionary *previousSnapshot) {
     if (!s_liveProfile || localPlistPath.length == 0) return;
     if (previousSnapshot && [previousSnapshot isEqualToDictionary:s_liveProfile]) return;
@@ -223,7 +285,9 @@ static void ensureProfileLoaded(void) {
     s_launchSystemUptime = [[NSProcessInfo processInfo] systemUptime];
 
     NSString *homePath = NSHomeDirectory() ?: @"";
-    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier] ?: @"com.burbn.instagram";
+    NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier] ?: BUNDLE_ID_INSTAGRAM;
+    s_isEditsProcess = ([bundleID caseInsensitiveCompare:BUNDLE_ID_EDITS] == NSOrderedSame);
+
     NSString *localPlistPath = [homePath stringByAppendingPathComponent:[@"Library" stringByAppendingPathComponent:LOCAL_PROFILE_FILENAME]];
     NSDictionary *diskLoaded = [NSDictionary dictionaryWithContentsOfFile:localPlistPath];
 
@@ -241,27 +305,7 @@ static void ensureProfileLoaded(void) {
         ? loadedGlobal[@"containersByUUID"]
         : nil;
 
-    // Buscar entrada correspondiente en el plist global si el sandbox permitio leerlo
-    NSDictionary *settingsEntry = nil;
-    if (byUUID) {
-        if ([byUUID[keyUUID] isKindOfClass:[NSDictionary class]]) {
-            settingsEntry = byUUID[keyUUID];
-        } else {
-            for (NSString *existingKey in byUUID) {
-                NSDictionary *cand = byUUID[existingKey];
-                if (![cand isKindOfClass:[NSDictionary class]] || ![cand[@"bundleID"] isEqualToString:bundleID]) continue;
-                NSString *candPath = cand[@"path"] ?: @"";
-                NSString *candCraneID = cand[@"craneIdentifier"] ?: @"";
-                NSString *candName = cand[@"containerName"] ?: @"";
-                if ([candPath isEqualToString:homePath] ||
-                    (candCraneID.length > 0 && ![candCraneID isEqualToString:@"Default"] && [candCraneID caseInsensitiveCompare:craneID] == NSOrderedSame) ||
-                    (craneName.length > 0 && ![craneName isEqualToString:@"Default"] && [candName caseInsensitiveCompare:craneName] == NSOrderedSame)) {
-                    settingsEntry = cand;
-                    break;
-                }
-            }
-        }
-    }
+    NSDictionary *settingsEntry = findMatchingSettingsEntry(byUUID, bundleID, homePath, keyUUID, craneID, craneName);
 
     NSMutableDictionary *profile = nil;
     if ([diskLoaded isKindOfClass:[NSDictionary class]] && diskLoaded[@"bootSessionUUID"]) {
@@ -273,13 +317,16 @@ static void ensureProfileLoaded(void) {
         } else {
             NSArray *syncKeys = @[
                 @"enabled", @"masterEnabled", @"appEnabled", @"effectiveShieldActive",
-                @"containerName", @"craneIdentifier", @"showDebugBadge",
+                @"containerName", @"showDebugBadge",
                 @"spoofIDs", @"spoofLocation", @"spoofHardware", @"spoofSecurity",
                 @"bootSessionUUID", @"spoofedBootEpoch", @"spoofedBootUsec", @"lastBootUUIDForTime",
                 @"batteryLevel", @"audioVolume", @"brightness", @"pasteboardCount"
             ];
             for (NSString *k in syncKeys) {
                 if (settingsEntry[k] != nil) profile[k] = settingsEntry[k];
+            }
+            if (!s_isEditsProcess && settingsEntry[@"craneIdentifier"] != nil) {
+                profile[@"craneIdentifier"] = settingsEntry[@"craneIdentifier"];
             }
             BOOL settingsAnchored = [settingsEntry[@"locationAnchored"] boolValue];
             BOOL diskAnchored = [profile[@"locationAnchored"] boolValue];
@@ -320,8 +367,12 @@ static void ensureProfileLoaded(void) {
         } mutableCopy];
     } else {
         profile[@"schemaVersion"] = @(CURRENT_SCHEMA_VERSION);
+        profile[@"containerUUID"] = keyUUID;
         profile[@"bundleID"] = bundleID;
         profile[@"path"] = homePath;
+        if (s_isEditsProcess && craneID.length > 0) {
+            profile[@"craneIdentifier"] = craneID;
+        }
         if (craneName.length > 0 && ![craneName isEqualToString:keyUUID]) {
             profile[@"containerName"] = craneName;
         }
@@ -360,11 +411,11 @@ static void ensureProfileLoaded(void) {
     double awakeRatio = 0.72 + ((double)(ratioSeed % 17ULL) / 100.0);
     s_baseAwakeUptimeSec = wallSinceBoot * awakeRatio;
 
-    // Resolver activacion sin apagado silencioso si el sandbox bloquea el plist global
+    // Resolver activacion (Edits sigue el switch de Instagram)
     BOOL contOn = (profile[@"enabled"] == nil) ? YES : [profile[@"enabled"] boolValue];
     if (canReadGlobal) {
         BOOL masterOn = [loadedGlobal[@"masterEnabled"] boolValue];
-        BOOL appOn = [bundleID isEqualToString:@"com.burbn.instagram"]
+        BOOL appOn = isInstagramFamilyBundle(bundleID)
             ? [loadedGlobal[@"enableIG"] boolValue]
             : [loadedGlobal[@"enableReddit"] boolValue];
         s_shieldActive = (masterOn && appOn && contOn);
@@ -392,20 +443,23 @@ static void ensureProfileLoaded(void) {
     s_spoofHardware = s_shieldActive && (profile[@"spoofHardware"] == nil ? YES : [profile[@"spoofHardware"] boolValue]);
     s_spoofSecurity = s_shieldActive && (profile[@"spoofSecurity"] == nil ? YES : [profile[@"spoofSecurity"] boolValue]);
 
-    // Sensores con variacion organica por sesion
+    // Sensores con variacion determinista por hora (coherente entre Instagram y Edits)
     float rawBat = profile[@"batteryLevel"] ? [profile[@"batteryLevel"] floatValue] : 0.62f;
     float rawBri = profile[@"brightness"] ? [profile[@"brightness"] floatValue] : 0.48f;
     float rawVol = profile[@"audioVolume"] ? [profile[@"audioVolume"] floatValue] : 0.40f;
     NSInteger rawPb = profile[@"pasteboardCount"] ? [profile[@"pasteboardCount"] integerValue] : 8;
 
-    float batJitter = ((int)arc4random_uniform(5) - 2) * 0.01f;
-    float briJitter = ((int)arc4random_uniform(5) - 2) * 0.01f;
-    float volJitter = ((int)arc4random_uniform(5) - 2) * 0.01f;
+    long long hourBucket = (long long)(nowEpoch / 3600);
+    uint64_t jSeed = deterministicHash64([NSString stringWithFormat:@"%@_%lld", currentBootUUID, hourBucket]);
+    float batJitter = ((int)(jSeed % 5ULL) - 2) * 0.01f;
+    float briJitter = ((int)((jSeed >> 4) % 5ULL) - 2) * 0.01f;
+    float volJitter = ((int)((jSeed >> 8) % 5ULL) - 2) * 0.01f;
+    NSInteger pbJitter = (NSInteger)((jSeed >> 12) % 3ULL);
 
     s_sessionBatteryBase = clampFloat(rawBat + batJitter, 0.18f, 0.95f);
     s_sessionBrightness = clampFloat(rawBri + briJitter, 0.15f, 0.92f);
     s_sessionVolume = clampFloat(rawVol + volJitter, 0.10f, 0.90f);
-    s_sessionPasteboardCount = MAX(1, rawPb + (NSInteger)arc4random_uniform(3));
+    s_sessionPasteboardCount = MAX(1, rawPb + pbJitter);
 
     // Sincronizar Zona Horaria e Idioma en C (POSIX), CoreFoundation y Objective-C
     if (s_spoofLocation) {
@@ -483,15 +537,17 @@ static void showOptionalDebugToast(int attempt) {
     toast.textColor = [UIColor whiteColor];
     toast.userInteractionEnabled = NO;
 
+    NSString *appTag = s_isEditsProcess ? @" [Edits ↔ IG]" : @"";
     if (s_shieldActive) {
         toast.backgroundColor = [UIColor colorWithRed:0.06 green:0.48 blue:0.24 alpha:0.92];
-        toast.text = [NSString stringWithFormat:@"IGFarmShield • %@\nTZ: %@ • Bat: %d%%",
+        toast.text = [NSString stringWithFormat:@"IGFarmShield • %@%@\nTZ: %@ • Bat: %d%%",
                       s_cachedContainerName,
+                      appTag,
                       s_cachedTimeZoneObj ? s_cachedTimeZoneObj.name : @"Sistema",
                       (int)(s_sessionBatteryBase * 100.0f)];
     } else {
         toast.backgroundColor = [UIColor colorWithRed:0.40 green:0.40 blue:0.44 alpha:0.90];
-        toast.text = [NSString stringWithFormat:@"IGFarmShield • %@ (En Pausa)", s_cachedContainerName];
+        toast.text = [NSString stringWithFormat:@"IGFarmShield • %@%@ (En Pausa)", s_cachedContainerName, appTag];
     }
 
     [targetWin addSubview:toast];
