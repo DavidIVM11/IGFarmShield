@@ -2,24 +2,14 @@
 #import <UIKit/UIKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <QuartzCore/QuartzCore.h>
-#import <CFNetwork/CFNetwork.h>
-#import <CoreTelephony/CTCarrier.h>
-#import <CoreTelephony/CTTelephonyNetworkInfo.h>
-#import <SystemConfiguration/SystemConfiguration.h>
-#import <SystemConfiguration/CaptiveNetwork.h>
 #import <AVFoundation/AVFoundation.h>
 #import <sys/types.h>
-#import <sys/socket.h>
 #import <sys/time.h>
-#import <netinet/in.h>
-#import <arpa/inet.h>
-#import <ifaddrs.h>
-#import <net/if.h>
-#import <netdb.h>
 #import <sys/sysctl.h>
 #import <os/lock.h>
 #import <dlfcn.h>
-#import <stddef.h>
+#import <unistd.h>
+#import <errno.h>
 #import <string.h>
 #import <strings.h>
 #import <stdlib.h>
@@ -39,93 +29,52 @@ void MSHookFunction(void *symbol, void *replace, void **result);
 
 #define GLOBAL_STATE_PLIST @"/var/jb/var/mobile/Library/Preferences/com.ivm.igfarmshield.state.plist"
 #define MIRROR_STATE_PLIST @"/var/jb/Library/Application Support/IGFarmShield/state_mirror.plist"
-#define CRANE_PREFS_JB @"/var/jb/var/mobile/Library/Preferences/com.opa334.craneprefs.plist"
-#define CRANE_PREFS_VAR @"/var/mobile/Library/Preferences/com.opa334.craneprefs.plist"
-#define CRANE_MAIN_JB @"/var/jb/var/mobile/Library/Preferences/com.opa334.crane.plist"
-#define CRANE_MAIN_VAR @"/var/mobile/Library/Preferences/com.opa334.crane.plist"
-#define CURRENT_SCHEMA_VERSION 38
+#define LOCAL_PROFILE_FILENAME @".igshield_container.plist"
+#define CURRENT_SCHEMA_VERSION 40
 
-@interface NSMutableURLRequest (HTTP3Disable)
-- (void)setAssumesHTTP3Capable:(BOOL)capable;
-- (BOOL)assumesHTTP3Capable;
-@end
-
-@interface _UIStatusBarLocalOverlayWindow : UIWindow
-@end
-
-@implementation _UIStatusBarLocalOverlayWindow
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    return nil;
-}
-- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    return NO;
-}
-@end
-
-static NSString *origCraneIDFV = nil;
-static NSUUID *s_cachedSpoofedIDFV = nil;
-static NSMutableDictionary *liveContainerProfile = nil;
-static CTCarrier *s_syntheticCarrier = nil;
-static NSTimeInterval sessionStartTimestamp = 0;
-static NSTimeInterval s_launchSystemUptime = 0;
-static double s_baseAwakeUptimeSec = 3600.0;
-static BOOL bannerShownThisSession = NO;
-static _UIStatusBarLocalOverlayWindow *persistentBadgeWindow = nil;
-static UILabel *persistentBadgePill = nil;
-static dispatch_source_t s_tunnelWatchdogTimer = nil;
-static int s_lastRenderedBadgeState = -1;
-
-// Estado inmutable en RAM/C sincronizado con barreras atomicas ARM64
+// ============================================================================
+// ESTADO INMUTABLE EN RAM (SINCRONIZADO CON BARRERA ATOMICA ARM64)
+// ============================================================================
 static BOOL s_profileInitialized = NO;
 static BOOL s_shieldActive = NO;
 static BOOL s_spoofIDs = NO;
-static BOOL s_spoofNetwork = NO;
 static BOOL s_spoofLocation = NO;
 static BOOL s_spoofHardware = NO;
 static BOOL s_spoofSecurity = NO;
-static BOOL s_isCellularMode = YES;
+static BOOL s_showDebugBadge = NO;
+
+static NSMutableDictionary *s_liveProfile = nil;
+static NSTimeInterval s_sessionStartEpoch = 0;
+static NSTimeInterval s_launchSystemUptime = 0;
+static double s_baseAwakeUptimeSec = 3600.0;
+
 static float s_sessionBatteryBase = 0.62f;
 static float s_sessionBrightness = 0.48f;
 static float s_sessionVolume = 0.40f;
 static NSInteger s_sessionPasteboardCount = 8;
-static unsigned long long s_cachedFreeBytesBase = 24000000000ULL;
-static int32_t s_spoofedFsid0 = 0;
-static in_addr_t s_spoofedLanAddr = 0;
-static in_addr_t s_spoofedLanMask = 0;
-static in_addr_t s_spoofedLanBcast = 0;
-static in_addr_t s_spoofedCellularAddr = 0;
+
 static time_t s_spoofedBootSec = 0;
 static suseconds_t s_spoofedBootUsec = 0;
 static char s_cachedBootUUIDC[64] = {0};
-static char s_containerHomePath[PATH_MAX] = {0};
-static size_t s_containerHomeLen = 0;
 
 static NSString *s_cachedContainerName = @"Default";
-static NSString *s_cachedCarrierName = @"T-Mobile";
-static NSString *s_cachedCarrierMCC = @"310";
-static NSString *s_cachedCarrierMNC = @"260";
-static NSString *s_cachedCarrierISO = @"us";
-static NSString *s_cachedSSID = @"HomeWiFi-5G";
-static NSString *s_cachedBSSID = @"a4:83:e7:21:9a:10";
-static NSData *s_cachedSSIDData = nil;
 static NSTimeZone *s_cachedTimeZoneObj = nil;
+static CFTimeZoneRef s_cachedCFTimeZone = NULL;
 static NSLocale *s_cachedLocaleObj = nil;
+static CFLocaleRef s_cachedCFLocale = NULL;
 static NSArray<NSString *> *s_cachedPreferredLangs = nil;
 
 static __thread BOOL s_inInternalCall = NO;
-
 static os_unfair_lock s_profileInitLock = OS_UNFAIR_LOCK_INIT;
-static os_unfair_lock s_tunnelCacheLock = OS_UNFAIR_LOCK_INIT;
-static os_unfair_lock s_idfvLock = OS_UNFAIR_LOCK_INIT;
-static BOOL s_cachedTunnelUp = NO;
-static CFAbsoluteTime s_lastTunnelCheck = 0;
+static BOOL s_toastShownThisSession = NO;
 
-// Unicamente hooks de funciones C completas en espacio de usuario (seguros en ElleKit)
+// Unicamente hooks C de espacio de usuario seguros en ElleKit (ARM64)
 static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
-static int (*orig_getifaddrs)(struct ifaddrs **) = NULL;
-static int (*orig_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = NULL;
-static CFDictionaryRef (*orig_CNCopyCurrentNetworkInfo)(CFStringRef) = NULL;
-static Boolean (*orig_SCNetworkReachabilityGetFlags)(SCNetworkReachabilityRef, SCNetworkReachabilityFlags *) = NULL;
+static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = NULL;
+static int (*orig_gethostname)(char *, size_t) = NULL;
+static CFTimeZoneRef (*orig_CFTimeZoneCopySystem)(void) = NULL;
+static CFTimeZoneRef (*orig_CFTimeZoneCopyDefault)(void) = NULL;
+static CFLocaleRef (*orig_CFLocaleCopyCurrent)(void) = NULL;
 
 static void ensureProfileLoaded(void);
 
@@ -143,15 +92,6 @@ static float clampFloat(float val, float minVal, float maxVal) {
     if (val < minVal) return minVal;
     if (val > maxVal) return maxVal;
     return val;
-}
-
-static BOOL containsIgnoreCaseC(const char *haystack, const char *needle) {
-    if (!haystack || !needle || !*needle) return NO;
-    size_t nLen = strlen(needle);
-    for (const char *p = haystack; *p != '\0'; p++) {
-        if (strncasecmp(p, needle, nLen) == 0) return YES;
-    }
-    return NO;
 }
 
 static uint64_t deterministicHash64(NSString *salt) {
@@ -173,157 +113,15 @@ static uint64_t randomSeed64(NSString *salt) {
     return hash ^ r;
 }
 
-static NSString *deterministicUUIDStringFromSalt(NSString *salt) {
-    uint64_t h1 = deterministicHash64(salt ?: @"IGFarmShield");
-    uint64_t h2 = deterministicHash64([NSString stringWithFormat:@"%@_v4_%llu", salt ?: @"IG", h1]);
-    uint32_t d1 = (uint32_t)(h1 >> 32);
-    uint16_t d2 = (uint16_t)(h1 & 0xFFFF);
-    uint16_t d3 = (uint16_t)(((h1 >> 16) & 0x0FFF) | 0x4000);
-    uint16_t d4 = (uint16_t)(((h2 >> 48) & 0x3FFF) | 0x8000);
-    uint64_t d5 = (h2 & 0xFFFFFFFFFFFFULL);
-    return [NSString stringWithFormat:@"%08X-%04X-%04X-%04X-%012llX", d1, d2, d3, d4, d5];
+static BOOL isOwnConfigPath(NSString *path) {
+    if (!path || path.length == 0) return NO;
+    return ([path rangeOfString:LOCAL_PROFILE_FILENAME options:NSCaseInsensitiveSearch].location != NSNotFound);
 }
 
-static BOOL isTunnelInterfaceNameC(const char *ifName) {
-    if (!ifName) return NO;
-    return (strncmp(ifName, "utun", 4) == 0 ||
-            strncmp(ifName, "ppp", 3) == 0 ||
-            strncmp(ifName, "ipsec", 5) == 0 ||
-            strncmp(ifName, "tun", 3) == 0 ||
-            strncmp(ifName, "tap", 3) == 0 ||
-            strncmp(ifName, "wg", 2) == 0);
-}
-
-static BOOL isSecondaryWifiInterfaceNameC(const char *ifName) {
-    if (!ifName) return NO;
-    return (strncmp(ifName, "awdl", 4) == 0 ||
-            strncmp(ifName, "llw", 3) == 0 ||
-            strncmp(ifName, "ap", 2) == 0 ||
-            strncmp(ifName, "bridge", 6) == 0);
-}
-
-static BOOL hasActiveUtunTunnelLive(void) {
-    struct ifaddrs *interfaces = NULL;
-    int (*fn)(struct ifaddrs **) = orig_getifaddrs ? orig_getifaddrs : getifaddrs;
-    if (!fn || fn(&interfaces) != 0 || !interfaces) return NO;
-    BOOL found = NO;
-    for (struct ifaddrs *cur = interfaces; cur != NULL; cur = cur->ifa_next) {
-        if (cur->ifa_name && (cur->ifa_flags & IFF_UP) && isTunnelInterfaceNameC(cur->ifa_name)) {
-            if (cur->ifa_addr && cur->ifa_addr->sa_family == AF_INET) {
-                struct sockaddr_in sin;
-                memcpy(&sin, cur->ifa_addr, sizeof(sin));
-                if (sin.sin_addr.s_addr != 0) {
-                    found = YES;
-                    break;
-                }
-            }
-        }
-    }
-    freeifaddrs(interfaces);
-    return found;
-}
-
-static BOOL hasActiveUtunTunnelCached(void) {
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    os_unfair_lock_lock(&s_tunnelCacheLock);
-    if ((now - s_lastTunnelCheck) < 0.8) {
-        BOOL cached = s_cachedTunnelUp;
-        os_unfair_lock_unlock(&s_tunnelCacheLock);
-        return cached;
-    }
-    os_unfair_lock_unlock(&s_tunnelCacheLock);
-
-    BOOL liveUp = hasActiveUtunTunnelLive();
-
-    os_unfair_lock_lock(&s_tunnelCacheLock);
-    s_lastTunnelCheck = now;
-    s_cachedTunnelUp = liveUp;
-    os_unfair_lock_unlock(&s_tunnelCacheLock);
-    return liveUp;
-}
-
-static void persistCurrentProfileToSandboxIfNeeded(NSDictionary *previousDiskSnapshot) {
-    if (!liveContainerProfile || s_containerHomeLen == 0) return;
-    if (previousDiskSnapshot && [previousDiskSnapshot isEqualToDictionary:liveContainerProfile]) return;
-
-    BOOL prev = s_inInternalCall;
-    s_inInternalCall = YES;
-    NSString *homePath = [NSString stringWithUTF8String:s_containerHomePath];
-    if (homePath.length > 0) {
-        NSString *libDir = [homePath stringByAppendingPathComponent:@"Library"];
-        NSFileManager *fm = [NSFileManager defaultManager];
-        if (![fm fileExistsAtPath:libDir]) {
-            [fm createDirectoryAtPath:libDir withIntermediateDirectories:YES attributes:nil error:nil];
-        }
-        NSString *localPlist = [libDir stringByAppendingPathComponent:@".igshield_container.plist"];
-        [liveContainerProfile writeToFile:localPlist atomically:YES];
-    }
-    s_inInternalCall = prev;
-}
-
-static void searchNestedMetadata(id node, NSString **outID, NSString **outName, NSString *bundleID) {
-    if (!node) return;
-    if ([node isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *dict = (NSDictionary *)node;
-        for (id k in dict) {
-            NSString *kl = [[k description] lowercaseString];
-            id val = dict[k];
-            if ([val isKindOfClass:[NSString class]] && [val length] > 0) {
-                NSString *vStr = (NSString *)val;
-                if ([kl containsString:@"name"] || [kl containsString:@"label"] || [kl containsString:@"title"]) {
-                    if (!*outName) *outName = vStr;
-                } else if (([kl containsString:@"id"] || [kl containsString:@"crane"] || [kl containsString:@"container"] || [kl containsString:@"uuid"]) &&
-                           ![vStr isEqualToString:bundleID] && ![vStr hasPrefix:@"com."]) {
-                    if (!*outID) *outID = vStr;
-                }
-            } else if ([val isKindOfClass:[NSDictionary class]] || [val isKindOfClass:[NSArray class]]) {
-                searchNestedMetadata(val, outID, outName, bundleID);
-            }
-        }
-    } else if ([node isKindOfClass:[NSArray class]]) {
-        for (id item in (NSArray *)node) {
-            searchNestedMetadata(item, outID, outName, bundleID);
-        }
-    }
-}
-
-static NSString *findCraneNameInNode(id node, NSString *targetID) {
-    if (!node || !targetID || targetID.length == 0) return nil;
-    if ([node isKindOfClass:[NSDictionary class]]) {
-        NSDictionary *dict = (NSDictionary *)node;
-        for (id k in dict) {
-            NSString *kStr = [k description];
-            id val = dict[k];
-            if ([kStr caseInsensitiveCompare:targetID] == NSOrderedSame) {
-                if ([val isKindOfClass:[NSString class]] && [val length] > 0) return val;
-                if ([val isKindOfClass:[NSDictionary class]]) {
-                    for (NSString *nk in @[@"name", @"displayName", @"label", @"title", @"containerName"]) {
-                        if ([val[nk] isKindOfClass:[NSString class]] && [val[nk] length] > 0) return val[nk];
-                    }
-                }
-            }
-            if ([val isKindOfClass:[NSString class]] && [val caseInsensitiveCompare:targetID] == NSOrderedSame) {
-                for (NSString *nk in @[@"name", @"displayName", @"label", @"title", @"containerName"]) {
-                    if ([dict[nk] isKindOfClass:[NSString class]] && [dict[nk] length] > 0 && ![dict[nk] isEqualToString:targetID]) {
-                        return dict[nk];
-                    }
-                }
-            }
-            if ([val isKindOfClass:[NSDictionary class]] || [val isKindOfClass:[NSArray class]]) {
-                NSString *found = findCraneNameInNode(val, targetID);
-                if (found) return found;
-            }
-        }
-    } else if ([node isKindOfClass:[NSArray class]]) {
-        for (id item in (NSArray *)node) {
-            NSString *found = findCraneNameInNode(item, targetID);
-            if (found) return found;
-        }
-    }
-    return nil;
-}
-
-static NSDictionary *resolveCraneIdentityDict(NSString *homePath, NSString *bundleID, NSDictionary *cachedLocal) {
+// ============================================================================
+// DETECCION PASIVA DEL CONTENEDOR DE CRANE
+// ============================================================================
+static NSDictionary *resolveCraneIdentity(NSString *homePath, NSString *bundleID, NSDictionary *diskLocal) {
     NSString *folderUUID = [homePath lastPathComponent] ?: @"Default";
     NSString *craneID = nil;
     NSString *craneName = nil;
@@ -332,91 +130,81 @@ static NSDictionary *resolveCraneIdentityDict(NSString *homePath, NSString *bund
     const char *envID = getenv("CRANE_CONTAINER_ID");
     const char *envIdent = getenv("CRANE_IDENTIFIER");
 
-    if (envName && strlen(envName) > 0) craneName = [NSString stringWithUTF8String:envName];
-    if (envID && strlen(envID) > 0) craneID = [NSString stringWithUTF8String:envID];
-    if (envIdent && strlen(envIdent) > 0 && !craneID) craneID = [NSString stringWithUTF8String:envIdent];
+    if (envName && envName[0] != '\0') craneName = [NSString stringWithUTF8String:envName];
+    if (envID && envID[0] != '\0') craneID = [NSString stringWithUTF8String:envID];
+    if (!craneID && envIdent && envIdent[0] != '\0') craneID = [NSString stringWithUTF8String:envIdent];
 
-    if (craneID.length > 0 && craneName.length > 0) {
-        return @{
-            @"keyUUID": folderUUID,
-            @"craneID": craneID,
-            @"craneName": craneName
-        };
-    }
-
-    if ([cachedLocal isKindOfClass:[NSDictionary class]]) {
-        NSString *savedCID = cachedLocal[@"craneIdentifier"];
-        NSString *savedCName = cachedLocal[@"containerName"];
-        if (!craneID && [savedCID isKindOfClass:[NSString class]] && savedCID.length > 0) {
-            craneID = savedCID;
+    if ([diskLocal isKindOfClass:[NSDictionary class]]) {
+        if (!craneID && [diskLocal[@"craneIdentifier"] isKindOfClass:[NSString class]] && [diskLocal[@"craneIdentifier"] length] > 0) {
+            craneID = diskLocal[@"craneIdentifier"];
         }
-        if (!craneName && [savedCName isKindOfClass:[NSString class]] && savedCName.length > 0 &&
-            ![savedCName isEqualToString:folderUUID]) {
-            craneName = savedCName;
-        }
-        if (craneID.length > 0 && craneName.length > 0) {
-            return @{
-                @"keyUUID": folderUUID,
-                @"craneID": craneID,
-                @"craneName": craneName
-            };
+        if (!craneName && [diskLocal[@"containerName"] isKindOfClass:[NSString class]] &&
+            [diskLocal[@"containerName"] length] > 0 &&
+            ![diskLocal[@"containerName"] isEqualToString:folderUUID]) {
+            craneName = diskLocal[@"containerName"];
         }
     }
 
-    NSString *metaPath = [homePath stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
-    NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
-    if ([meta isKindOfClass:[NSDictionary class]]) {
-        for (NSString *rk in @[@"com.opa334.crane.container.name", @"craneContainerName"]) {
-            if (!craneName && [meta[rk] isKindOfClass:[NSString class]] && [meta[rk] length] > 0) craneName = meta[rk];
-        }
-        for (NSString *ik in @[@"com.opa334.crane.container.identifier", @"com.opa334.crane.container.id", @"craneContainerIdentifier"]) {
-            if (!craneID && [meta[ik] isKindOfClass:[NSString class]] && [meta[ik] length] > 0) craneID = meta[ik];
-        }
-        NSDictionary *userInfo = meta[@"MCMMetadataUserInfo"];
-        if (userInfo) searchNestedMetadata(userInfo, &craneID, &craneName, bundleID);
-    }
-
-    if (!craneName) {
-        for (NSString *pPath in @[CRANE_PREFS_JB, CRANE_MAIN_JB, CRANE_PREFS_VAR, CRANE_MAIN_VAR]) {
-            NSDictionary *cPrefs = [NSDictionary dictionaryWithContentsOfFile:pPath];
-            if ([cPrefs isKindOfClass:[NSDictionary class]] && [cPrefs count] > 0) {
-                if (!craneName && craneID) craneName = findCraneNameInNode(cPrefs, craneID);
-                if (!craneName && origCraneIDFV) {
-                    NSString *foundByIDFV = findCraneNameInNode(cPrefs, origCraneIDFV);
-                    if (foundByIDFV) {
-                        craneName = foundByIDFV;
-                        if (!craneID) craneID = origCraneIDFV;
+    if (!craneID || !craneName) {
+        NSString *metaPath = [homePath stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"];
+        NSDictionary *meta = [NSDictionary dictionaryWithContentsOfFile:metaPath];
+        if ([meta isKindOfClass:[NSDictionary class]]) {
+            if (!craneName) {
+                for (NSString *rk in @[@"com.opa334.crane.container.name", @"craneContainerName"]) {
+                    if ([meta[rk] isKindOfClass:[NSString class]] && [meta[rk] length] > 0) {
+                        craneName = meta[rk];
+                        break;
                     }
                 }
-                if (!craneName) craneName = findCraneNameInNode(cPrefs, folderUUID);
+            }
+            if (!craneID) {
+                for (NSString *ik in @[@"com.opa334.crane.container.identifier", @"com.opa334.crane.container.id", @"craneContainerIdentifier"]) {
+                    if ([meta[ik] isKindOfClass:[NSString class]] && [meta[ik] length] > 0) {
+                        craneID = meta[ik];
+                        break;
+                    }
+                }
+            }
+            if (!craneID && [meta[@"MCMMetadataUUID"] isKindOfClass:[NSString class]]) {
+                craneID = meta[@"MCMMetadataUUID"];
             }
         }
     }
 
-    if (!craneID && origCraneIDFV && origCraneIDFV.length >= 32) craneID = origCraneIDFV;
-    if (!craneID) craneID = meta[@"MCMMetadataUUID"] ?: folderUUID;
+    if (!craneID || craneID.length == 0) craneID = folderUUID;
     if (!craneName || craneName.length == 0) {
-        NSDictionary *userInfo = [meta isKindOfClass:[NSDictionary class]] ? meta[@"MCMMetadataUserInfo"] : nil;
-        if ((!userInfo || [userInfo count] == 0) || [craneID caseInsensitiveCompare:@"default"] == NSOrderedSame) {
-            craneName = @"Default";
-        } else {
-            craneName = craneID;
-        }
+        craneName = ([craneID caseInsensitiveCompare:@"default"] == NSOrderedSame) ? @"Default" : craneID;
     }
 
     return @{
         @"keyUUID": folderUUID,
-        @"craneID": craneID ?: @"Default",
-        @"craneName": craneName ?: @"Default"
+        @"craneID": craneID,
+        @"craneName": craneName
     };
 }
 
-static NSTimeInterval spoofedSystemUptime(void) {
+static void persistLocalProfileIfChanged(NSString *localPlistPath, NSDictionary *previousSnapshot) {
+    if (!s_liveProfile || localPlistPath.length == 0) return;
+    if (previousSnapshot && [previousSnapshot isEqualToDictionary:s_liveProfile]) return;
+
+    BOOL prev = s_inInternalCall;
+    s_inInternalCall = YES;
+    NSString *libDir = [localPlistPath stringByDeletingLastPathComponent];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:libDir]) {
+        [fm createDirectoryAtPath:libDir withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    [s_liveProfile writeToFile:localPlistPath atomically:YES];
+    s_inInternalCall = prev;
+}
+
+static NSTimeInterval computeSpoofedSystemUptime(void) {
     BOOL prev = s_inInternalCall;
     s_inInternalCall = YES;
     NSTimeInterval nowUp = [[NSProcessInfo processInfo] systemUptime];
     s_inInternalCall = prev;
-    double delta = (s_launchSystemUptime > 0) ? (nowUp - s_launchSystemUptime) : 0.0;
+
+    double delta = (s_launchSystemUptime > 0.0) ? (nowUp - s_launchSystemUptime) : 0.0;
     if (delta < 0.0) delta = 0.0;
     return s_baseAwakeUptimeSec + delta;
 }
@@ -430,43 +218,29 @@ static void ensureProfileLoaded(void) {
     }
     s_inInternalCall = YES;
 
-    sessionStartTimestamp = CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970;
+    s_sessionStartEpoch = CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970;
     s_launchSystemUptime = [[NSProcessInfo processInfo] systemUptime];
 
     NSString *homePath = NSHomeDirectory() ?: @"";
-    if (homePath.length > 0) {
-        strncpy(s_containerHomePath, [homePath UTF8String], sizeof(s_containerHomePath) - 1);
-        s_containerHomePath[sizeof(s_containerHomePath) - 1] = '\0';
-        s_containerHomeLen = strlen(s_containerHomePath);
-    }
-
     NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier] ?: @"com.burbn.instagram";
-    NSString *localPlist = [homePath stringByAppendingPathComponent:@"Library/.igshield_container.plist"];
-    NSDictionary *diskLoaded = [NSDictionary dictionaryWithContentsOfFile:localPlist];
+    NSString *localPlistPath = [homePath stringByAppendingPathComponent:[@"Library" stringByAppendingPathComponent:LOCAL_PROFILE_FILENAME]];
+    NSDictionary *diskLoaded = [NSDictionary dictionaryWithContentsOfFile:localPlistPath];
 
-    NSDictionary *ident = resolveCraneIdentityDict(homePath, bundleID, diskLoaded);
+    NSDictionary *ident = resolveCraneIdentity(homePath, bundleID, diskLoaded);
     NSString *keyUUID = ident[@"keyUUID"];
     NSString *craneID = ident[@"craneID"];
     NSString *craneName = ident[@"craneName"];
-
-    uint64_t fsidHash = deterministicHash64([NSString stringWithFormat:@"APFS_%@_%@", bundleID, keyUUID]);
-    s_spoofedFsid0 = (int32_t)((fsidHash >> 32) & 0x7FFFFFFFU);
-    if (s_spoofedFsid0 == 0) s_spoofedFsid0 = 0x1A2B3C4D;
 
     NSDictionary *loadedGlobal = [NSDictionary dictionaryWithContentsOfFile:GLOBAL_STATE_PLIST];
     if (![loadedGlobal isKindOfClass:[NSDictionary class]] || loadedGlobal.count == 0) {
         loadedGlobal = [NSDictionary dictionaryWithContentsOfFile:MIRROR_STATE_PLIST];
     }
-    BOOL canReadGlobalPlist = ([loadedGlobal isKindOfClass:[NSDictionary class]] && loadedGlobal.count > 0);
-    NSDictionary *byUUID = (canReadGlobalPlist && [loadedGlobal[@"containersByUUID"] isKindOfClass:[NSDictionary class]])
+    BOOL canReadGlobal = ([loadedGlobal isKindOfClass:[NSDictionary class]] && loadedGlobal.count > 0);
+    NSDictionary *byUUID = (canReadGlobal && [loadedGlobal[@"containersByUUID"] isKindOfClass:[NSDictionary class]])
         ? loadedGlobal[@"containersByUUID"]
         : nil;
 
-    NSDictionary *activeMap = (canReadGlobalPlist && [loadedGlobal[@"activeInCrane"] isKindOfClass:[NSDictionary class]])
-        ? loadedGlobal[@"activeInCrane"]
-        : @{};
-    NSString *craneActiveIDForApp = activeMap[bundleID];
-
+    // Buscar entrada correspondiente en el plist global si el sandbox permitio leerlo
     NSDictionary *settingsEntry = nil;
     if (byUUID) {
         if ([byUUID[keyUUID] isKindOfClass:[NSDictionary class]]) {
@@ -477,32 +251,12 @@ static void ensureProfileLoaded(void) {
                 if (![cand isKindOfClass:[NSDictionary class]] || ![cand[@"bundleID"] isEqualToString:bundleID]) continue;
                 NSString *candPath = cand[@"path"] ?: @"";
                 NSString *candCraneID = cand[@"craneIdentifier"] ?: @"";
-                NSString *candIDFV = cand[@"idfv"] ?: @"";
                 NSString *candName = cand[@"containerName"] ?: @"";
                 if ([candPath isEqualToString:homePath] ||
-                    (origCraneIDFV.length > 0 && ([existingKey caseInsensitiveCompare:origCraneIDFV] == NSOrderedSame ||
-                                                  [candCraneID caseInsensitiveCompare:origCraneIDFV] == NSOrderedSame ||
-                                                  [candIDFV caseInsensitiveCompare:origCraneIDFV] == NSOrderedSame)) ||
                     (candCraneID.length > 0 && ![candCraneID isEqualToString:@"Default"] && [candCraneID caseInsensitiveCompare:craneID] == NSOrderedSame) ||
                     (craneName.length > 0 && ![craneName isEqualToString:@"Default"] && [candName caseInsensitiveCompare:craneName] == NSOrderedSame)) {
                     settingsEntry = cand;
                     break;
-                }
-            }
-            if (!settingsEntry && craneActiveIDForApp.length > 0) {
-                for (NSString *existingKey in byUUID) {
-                    NSDictionary *cand = byUUID[existingKey];
-                    if (![cand isKindOfClass:[NSDictionary class]] || ![cand[@"bundleID"] isEqualToString:bundleID]) continue;
-                    NSString *candPath = cand[@"path"] ?: @"";
-                    if (candPath.length > 0 && ![candPath isEqualToString:homePath]) continue;
-                    NSString *candCraneID = cand[@"craneIdentifier"] ?: @"";
-                    NSString *candName = cand[@"containerName"] ?: @"";
-                    if ([existingKey caseInsensitiveCompare:craneActiveIDForApp] == NSOrderedSame ||
-                        [candCraneID caseInsensitiveCompare:craneActiveIDForApp] == NSOrderedSame ||
-                        [candName caseInsensitiveCompare:craneActiveIDForApp] == NSOrderedSame) {
-                        settingsEntry = cand;
-                        break;
-                    }
                 }
             }
         }
@@ -516,42 +270,28 @@ static void ensureProfileLoaded(void) {
         if (!profile) {
             profile = [settingsEntry mutableCopy];
         } else {
-            for (NSString *k in @[@"enabled", @"masterEnabled", @"appEnabled", @"effectiveShieldActive", @"containerName", @"craneIdentifier", @"spoofIDs", @"spoofNetwork", @"spoofLocation", @"spoofHardware", @"spoofSecurity", @"localIP", @"cellularLocalIP", @"ssid", @"bssid", @"bootSessionUUID", @"spoofedBootEpoch", @"spoofedBootUsec", @"lastBootUUIDForTime", @"freeBytes", @"batteryLevel", @"audioVolume", @"brightness", @"pasteboardCount"]) {
+            NSArray *syncKeys = @[
+                @"enabled", @"masterEnabled", @"appEnabled", @"effectiveShieldActive",
+                @"containerName", @"craneIdentifier", @"showDebugBadge",
+                @"spoofIDs", @"spoofLocation", @"spoofHardware", @"spoofSecurity",
+                @"bootSessionUUID", @"spoofedBootEpoch", @"spoofedBootUsec", @"lastBootUUIDForTime",
+                @"batteryLevel", @"audioVolume", @"brightness", @"pasteboardCount"
+            ];
+            for (NSString *k in syncKeys) {
                 if (settingsEntry[k] != nil) profile[k] = settingsEntry[k];
             }
             BOOL settingsAnchored = [settingsEntry[@"locationAnchored"] boolValue];
             BOOL diskAnchored = [profile[@"locationAnchored"] boolValue];
             if (settingsAnchored || !diskAnchored) {
-                for (NSString *locKey in @[@"locationAnchored", @"timeZone", @"localeID", @"CarrierMode", @"CarrierName", @"CarrierMCC", @"CarrierMNC", @"CarrierISO", @"ispName", @"cityCountry", @"lastSyncedIP"]) {
+                for (NSString *locKey in @[@"locationAnchored", @"timeZone", @"localeID", @"cityCountry", @"lastSyncedIP"]) {
                     if (settingsEntry[locKey] != nil) profile[locKey] = settingsEntry[locKey];
                 }
             }
         }
     }
 
-    NSString *existingIDFV = ([profile[@"idfv"] isKindOfClass:[NSString class]] && [profile[@"idfv"] length] >= 32)
-        ? [profile[@"idfv"] uppercaseString]
-        : nil;
-    NSString *nativeCraneUUID = (origCraneIDFV && origCraneIDFV.length >= 32)
-        ? origCraneIDFV
-        : (existingIDFV ?: (([craneID containsString:@"-"] && craneID.length >= 32) ? [craneID uppercaseString] : deterministicUUIDStringFromSalt(keyUUID)));
-
     if (!profile || !profile[@"bootSessionUUID"]) {
         uint64_t seed = randomSeed64(keyUUID);
-        NSArray *ouis = @[@"a4:83:e7", @"28:80:88", @"00:1d:7e", @"c0:56:27", @"ec:1a:59", @"f0:9f:c2", @"04:d6:aa"];
-        NSArray *ssidPrefixes = @[@"HomeWiFi", @"ATT-Fiber", @"Xfinity-WiFi", @"SpectrumSetup", @"NETGEAR", @"TP-Link"];
-
-        NSString *oui = ouis[seed % ouis.count];
-        NSString *ssidPref = ssidPrefixes[(seed >> 3) % ssidPrefixes.count];
-        NSString *bssid = [NSString stringWithFormat:@"%@:%02x:%02x:%02x",
-                           oui, (unsigned int)((seed >> 8) & 0xFF), (unsigned int)((seed >> 16) & 0xFF), (unsigned int)((seed >> 24) & 0xFF)];
-        NSString *ssid = [NSString stringWithFormat:@"%@-%02X-5G", ssidPref, (unsigned int)(seed & 0xFF)];
-        NSString *localIP = [NSString stringWithFormat:@"192.168.1.%d", 15 + (int)(seed % 220)];
-        NSString *cellIP = [NSString stringWithFormat:@"100.%d.%d.%d",
-                            64 + (int)(seed % 60),
-                            1 + (int)((seed >> 8) % 250),
-                            2 + (int)((seed >> 16) % 250)];
-        unsigned long long freeBytes = ((14800ULL + (seed % 31500ULL)) * 1024ULL * 1024ULL) + ((seed >> 12) % 1048576ULL);
         BOOL manualEnabled = (settingsEntry && settingsEntry[@"enabled"] != nil) ? [settingsEntry[@"enabled"] boolValue] : YES;
 
         profile = [@{
@@ -563,74 +303,32 @@ static void ensureProfileLoaded(void) {
             @"path": homePath,
             @"enabled": @(manualEnabled),
             @"effectiveShieldActive": @(manualEnabled),
+            @"showDebugBadge": @NO,
             @"spoofIDs": @YES,
-            @"spoofNetwork": @YES,
             @"spoofLocation": @YES,
             @"spoofHardware": @YES,
             @"spoofSecurity": @YES,
             @"locationAnchored": @NO,
-            @"deviceModel": @"iPhone10,4",
-            @"craneOriginalIDFV": nativeCraneUUID,
-            @"idfv": nativeCraneUUID,
             @"bootSessionUUID": [[NSUUID UUID] UUIDString],
-            @"bssid": bssid,
-            @"ssid": ssid,
-            @"localIP": localIP,
-            @"cellularLocalIP": cellIP,
-            @"freeBytes": @(freeBytes),
-            @"batteryLevel": @(0.32f + ((seed % 60) / 100.0f)),
-            @"brightness": @(0.30f + (((seed >> 4) % 60) / 100.0f)),
-            @"audioVolume": @(0.20f + (((seed >> 6) % 70) / 100.0f)),
+            @"batteryLevel": @(0.32f + ((seed % 58) / 100.0f)),
+            @"brightness": @(0.30f + (((seed >> 4) % 58) / 100.0f)),
+            @"audioVolume": @(0.20f + (((seed >> 6) % 68) / 100.0f)),
             @"pasteboardCount": @(5 + (seed % 90)),
-            @"lastSyncedIP": @"Sin sincronizar",
-            @"ispName": @"Pendiente",
-            @"cityCountry": @"Sincroniza en el contenedor",
             @"timeZone": @"America/New_York",
-            @"localeID": @"en_US",
-            @"CarrierMode": @"CELLULAR",
-            @"CarrierName": @"T-Mobile",
-            @"CarrierMCC": @"310",
-            @"CarrierMNC": @"260",
-            @"CarrierISO": @"us"
+            @"localeID": @"en_US"
         } mutableCopy];
     } else {
-        if (!profile[@"idfv"] || [profile[@"idfv"] length] < 32) {
-            profile[@"idfv"] = nativeCraneUUID;
-            profile[@"craneOriginalIDFV"] = nativeCraneUUID;
-        }
         profile[@"schemaVersion"] = @(CURRENT_SCHEMA_VERSION);
         profile[@"bundleID"] = bundleID;
         profile[@"path"] = homePath;
-        if (craneName.length > 0 && ![craneName isEqualToString:keyUUID] &&
-            ![profile[@"containerName"] isEqualToString:craneName]) {
+        if (craneName.length > 0 && ![craneName isEqualToString:keyUUID]) {
             profile[@"containerName"] = craneName;
         }
     }
 
-    NSString *lanIP = profile[@"localIP"] ?: @"192.168.1.45";
-    if (![lanIP hasPrefix:@"192.168.1."]) {
-        uint64_t fixSeed = randomSeed64(keyUUID);
-        lanIP = [NSString stringWithFormat:@"192.168.1.%d", 15 + (int)(fixSeed % 220)];
-        profile[@"localIP"] = lanIP;
-    }
-    s_spoofedLanAddr = inet_addr([lanIP UTF8String]);
-    s_spoofedLanMask = htonl(0xFFFFFF00U);
-    s_spoofedLanBcast = (s_spoofedLanAddr & s_spoofedLanMask) | htonl(0x000000FFU);
-
-    NSString *cellIP = profile[@"cellularLocalIP"];
-    if (![cellIP isKindOfClass:[NSString class]] || ![cellIP hasPrefix:@"100."]) {
-        uint64_t cellSeed = randomSeed64(profile[@"bootSessionUUID"] ?: keyUUID);
-        cellIP = [NSString stringWithFormat:@"100.%d.%d.%d",
-                  64 + (int)(cellSeed % 60),
-                  1 + (int)((cellSeed >> 8) % 250),
-                  2 + (int)((cellSeed >> 16) % 250)];
-        profile[@"cellularLocalIP"] = cellIP;
-    }
-    s_spoofedCellularAddr = inet_addr([cellIP UTF8String]);
-
+    // Configurar Boot Session UUID y Boot Time coherentes
     NSString *currentBootUUID = profile[@"bootSessionUUID"] ?: [[NSUUID UUID] UUIDString];
-    strncpy(s_cachedBootUUIDC, [currentBootUUID UTF8String], sizeof(s_cachedBootUUIDC) - 1);
-    s_cachedBootUUIDC[sizeof(s_cachedBootUUIDC) - 1] = '\0';
+    strlcpy(s_cachedBootUUIDC, [currentBootUUID UTF8String], sizeof(s_cachedBootUUIDC));
 
     NSString *savedBootUUIDRef = profile[@"lastBootUUIDForTime"] ?: @"";
     long long savedBootSec = [profile[@"spoofedBootEpoch"] longLongValue];
@@ -661,8 +359,9 @@ static void ensureProfileLoaded(void) {
     double awakeRatio = 0.72 + ((double)(ratioSeed % 17ULL) / 100.0);
     s_baseAwakeUptimeSec = wallSinceBoot * awakeRatio;
 
-    BOOL contOn = [profile[@"enabled"] boolValue];
-    if (canReadGlobalPlist) {
+    // Resolver activacion sin apagado silencioso si el sandbox bloquea el plist global
+    BOOL contOn = (profile[@"enabled"] == nil) ? YES : [profile[@"enabled"] boolValue];
+    if (canReadGlobal) {
         BOOL masterOn = [loadedGlobal[@"masterEnabled"] boolValue];
         BOOL appOn = [bundleID isEqualToString:@"com.burbn.instagram"]
             ? [loadedGlobal[@"enableIG"] boolValue]
@@ -671,41 +370,28 @@ static void ensureProfileLoaded(void) {
         profile[@"masterEnabled"] = @(masterOn);
         profile[@"appEnabled"] = @(appOn);
         profile[@"effectiveShieldActive"] = @(s_shieldActive);
+        if (loadedGlobal[@"showDebugBadge"] != nil) {
+            profile[@"showDebugBadge"] = loadedGlobal[@"showDebugBadge"];
+        }
     } else if (profile[@"effectiveShieldActive"] != nil) {
         s_shieldActive = [profile[@"effectiveShieldActive"] boolValue];
     } else {
-        BOOL localMaster = (profile[@"masterEnabled"] == nil) ? NO : [profile[@"masterEnabled"] boolValue];
-        BOOL localApp = (profile[@"appEnabled"] == nil) ? NO : [profile[@"appEnabled"] boolValue];
-        s_shieldActive = (localMaster && localApp && contOn);
+        s_shieldActive = contOn;
     }
 
-    liveContainerProfile = profile;
-    persistCurrentProfileToSandboxIfNeeded(diskLoaded);
+    s_liveProfile = profile;
+    persistLocalProfileIfChanged(localPlistPath, diskLoaded);
 
     s_cachedContainerName = [profile[@"containerName"] ?: @"Default" copy];
-    s_cachedCarrierName = [profile[@"CarrierName"] ?: @"T-Mobile" copy];
-    s_cachedCarrierMCC = [profile[@"CarrierMCC"] ?: @"310" copy];
-    s_cachedCarrierMNC = [profile[@"CarrierMNC"] ?: @"260" copy];
-    s_cachedCarrierISO = [profile[@"CarrierISO"] ?: @"us" copy];
-    s_cachedSSID = [profile[@"ssid"] ?: @"HomeWiFi-5G" copy];
-    s_cachedBSSID = [profile[@"bssid"] ?: @"a4:83:e7:21:9a:10" copy];
-    s_cachedSSIDData = [s_cachedSSID dataUsingEncoding:NSUTF8StringEncoding];
-    s_cachedFreeBytesBase = profile[@"freeBytes"] ? [profile[@"freeBytes"] unsignedLongLongValue] : 24000000000ULL;
+    s_showDebugBadge = [profile[@"showDebugBadge"] boolValue];
 
-    NSString *idfvStr = profile[@"idfv"];
-    if ([idfvStr isKindOfClass:[NSString class]] && idfvStr.length >= 32) {
-        s_cachedSpoofedIDFV = [[NSUUID alloc] initWithUUIDString:idfvStr];
-    }
+    // Flags por modulo (solo los modulos pasivos reales)
+    s_spoofIDs = s_shieldActive && (profile[@"spoofIDs"] == nil ? YES : [profile[@"spoofIDs"] boolValue]);
+    s_spoofLocation = s_shieldActive && (profile[@"spoofLocation"] == nil ? YES : [profile[@"spoofLocation"] boolValue]);
+    s_spoofHardware = s_shieldActive && (profile[@"spoofHardware"] == nil ? YES : [profile[@"spoofHardware"] boolValue]);
+    s_spoofSecurity = s_shieldActive && (profile[@"spoofSecurity"] == nil ? YES : [profile[@"spoofSecurity"] boolValue]);
 
-    NSString *locID = profile[@"localeID"] ?: @"en_US";
-    s_cachedLocaleObj = [NSLocale localeWithLocaleIdentifier:locID];
-    NSString *lang = [locID stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
-    if ([lang caseInsensitiveCompare:@"en-US"] == NSOrderedSame) {
-        s_cachedPreferredLangs = @[@"en-US"];
-    } else {
-        s_cachedPreferredLangs = @[lang, @"en-US"];
-    }
-
+    // Sensores con variacion organica por sesion
     float rawBat = profile[@"batteryLevel"] ? [profile[@"batteryLevel"] floatValue] : 0.62f;
     float rawBri = profile[@"brightness"] ? [profile[@"brightness"] floatValue] : 0.48f;
     float rawVol = profile[@"audioVolume"] ? [profile[@"audioVolume"] floatValue] : 0.40f;
@@ -720,18 +406,34 @@ static void ensureProfileLoaded(void) {
     s_sessionVolume = clampFloat(rawVol + volJitter, 0.10f, 0.90f);
     s_sessionPasteboardCount = MAX(1, rawPb + (NSInteger)arc4random_uniform(3));
 
-    s_spoofIDs = s_shieldActive && (profile[@"spoofIDs"] == nil ? YES : [profile[@"spoofIDs"] boolValue]);
-    s_spoofNetwork = s_shieldActive && (profile[@"spoofNetwork"] == nil ? YES : [profile[@"spoofNetwork"] boolValue]);
-    s_spoofLocation = s_shieldActive && (profile[@"spoofLocation"] == nil ? YES : [profile[@"spoofLocation"] boolValue]);
-    s_spoofHardware = s_shieldActive && (profile[@"spoofHardware"] == nil ? YES : [profile[@"spoofHardware"] boolValue]);
-    s_spoofSecurity = s_shieldActive && (profile[@"spoofSecurity"] == nil ? YES : [profile[@"spoofSecurity"] boolValue]);
-    s_isCellularMode = ![profile[@"CarrierMode"] isEqualToString:@"WIFI_ONLY"];
+    // Sincronizar Zona Horaria e Idioma en C (POSIX), CoreFoundation y Objective-C
+    if (s_spoofLocation) {
+        NSString *tzName = profile[@"timeZone"];
+        if ([tzName isKindOfClass:[NSString class]] && tzName.length > 0 &&
+            ![tzName hasPrefix:@"Sincronizando"] && ![tzName hasPrefix:@"Sin "]) {
+            NSTimeZone *tzObj = [NSTimeZone timeZoneWithName:tzName];
+            if (tzObj) {
+                s_cachedTimeZoneObj = tzObj;
+                if (s_cachedCFTimeZone) CFRelease(s_cachedCFTimeZone);
+                s_cachedCFTimeZone = CFTimeZoneCreateWithName(kCFAllocatorDefault, (__bridge CFStringRef)tzName, true);
+                setenv("TZ", [tzName UTF8String], 1);
+                tzset();
+                [NSTimeZone setDefaultTimeZone:tzObj];
+            }
+        }
 
-    NSString *tzName = profile[@"timeZone"];
-    if (tzName && ![tzName hasPrefix:@"Sincronizando"] && ![tzName hasPrefix:@"Sin "] && tzName.length > 0) {
-        NSTimeZone *tzObj = [NSTimeZone timeZoneWithName:tzName];
-        if (tzObj) {
-            s_cachedTimeZoneObj = tzObj;
+        NSString *locID = ([profile[@"localeID"] isKindOfClass:[NSString class]] && [profile[@"localeID"] length] > 0)
+            ? profile[@"localeID"]
+            : @"en_US";
+        s_cachedLocaleObj = [NSLocale localeWithLocaleIdentifier:locID];
+        if (s_cachedCFLocale) CFRelease(s_cachedCFLocale);
+        s_cachedCFLocale = CFLocaleCreate(kCFAllocatorDefault, (__bridge CFStringRef)locID);
+
+        NSString *lang = [locID stringByReplacingOccurrencesOfString:@"_" withString:@"-"];
+        if ([lang caseInsensitiveCompare:@"en-US"] == NSOrderedSame) {
+            s_cachedPreferredLangs = @[@"en-US"];
+        } else {
+            s_cachedPreferredLangs = @[lang, @"en-US"];
         }
     }
 
@@ -741,76 +443,19 @@ static void ensureProfileLoaded(void) {
 }
 
 // ============================================================================
-// CAPSULA SUPERIOR CON MONITOR LOCAL DE TUNEL
+// TOAST DE DIAGNOSTICO OPCIONAL (APAGADO EN PRODUCCION, SIN VENTANA PERSISTENTE)
 // ============================================================================
-static void refreshBadgePillStateOnMain(void) {
-    if (!persistentBadgePill) return;
-    BOOL tunnelUp = hasActiveUtunTunnelLive();
-    int desiredState = 0;
-    if (s_shieldActive && s_spoofNetwork && !tunnelUp) {
-        desiredState = 2;
-    } else if (s_shieldActive) {
-        desiredState = 1;
-    } else {
-        desiredState = 0;
-    }
-
-    if (desiredState == s_lastRenderedBadgeState) return;
-    s_lastRenderedBadgeState = desiredState;
-
-    NSString *cName = s_cachedContainerName ?: @"Default";
-    CGRect screenBounds = [UIScreen mainScreen].bounds;
-
-    if (desiredState == 2) {
-        persistentBadgePill.backgroundColor = [UIColor colorWithRed:0.80 green:0.12 blue:0.12 alpha:0.96];
-        persistentBadgePill.text = [NSString stringWithFormat:@" ⛔ %@ (SIN TUNEL) ", cName];
-    } else if (desiredState == 1) {
-        persistentBadgePill.backgroundColor = [UIColor colorWithRed:0.04 green:0.52 blue:0.24 alpha:0.94];
-        persistentBadgePill.text = [NSString stringWithFormat:@" 🛡️ %@ ", cName];
-    } else {
-        persistentBadgePill.backgroundColor = [UIColor colorWithRed:0.38 green:0.38 blue:0.42 alpha:0.90];
-        persistentBadgePill.text = [NSString stringWithFormat:@" ⚪ %@ ", cName];
-    }
-
-    [persistentBadgePill sizeToFit];
-    CGFloat pillW = MIN(MAX(persistentBadgePill.bounds.size.width + 12.0, 62.0), 235.0);
-    persistentBadgePill.frame = CGRectMake((screenBounds.size.width - pillW) / 2.0, 18.0, pillW, 16.0);
-}
-
-static void startTunnelWatchdogTimer(void) {
-    if (s_tunnelWatchdogTimer != nil || !s_shieldActive || !s_spoofNetwork) return;
-    s_tunnelWatchdogTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    if (!s_tunnelWatchdogTimer) return;
-    dispatch_source_set_timer(s_tunnelWatchdogTimer,
-                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
-                              (uint64_t)(2.0 * NSEC_PER_SEC),
-                              (uint64_t)(0.3 * NSEC_PER_SEC));
-    dispatch_source_set_event_handler(s_tunnelWatchdogTimer, ^{
-        if ([UIApplication sharedApplication].applicationState == UIApplicationStateActive) {
-            refreshBadgePillStateOnMain();
-        }
-    });
-    dispatch_resume(s_tunnelWatchdogTimer);
-}
-
-static void showStartupBannerAndPersistentIcon(int attempt) {
-    if (bannerShownThisSession) return;
+static void showOptionalDebugToast(int attempt) {
+    if (s_toastShownThisSession) return;
     ensureProfileReadyInline();
-    if (!liveContainerProfile) return;
+    if (!s_showDebugBadge || !s_liveProfile) return;
 
-    s_inInternalCall = YES;
-    NSUUID *liveVendorUUID = [[UIDevice currentDevice] identifierForVendor];
-    UIWindowScene *activeScene = nil;
     UIWindow *targetWin = nil;
-
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if ([scene isKindOfClass:[UIWindowScene class]]) {
             UIWindowScene *ws = (UIWindowScene *)scene;
-            if (!activeScene || ws.activationState == UISceneActivationStateForegroundActive) {
-                activeScene = ws;
-            }
             for (UIWindow *w in ws.windows) {
-                if (w != persistentBadgeWindow && !w.hidden && w.alpha > 0.01 && w.bounds.size.width > 100) {
+                if (!w.hidden && w.alpha > 0.01 && w.bounds.size.width > 100) {
                     if (w.isKeyWindow || !targetWin) targetWin = w;
                 }
             }
@@ -818,92 +463,17 @@ static void showStartupBannerAndPersistentIcon(int attempt) {
     }
 
     if (!targetWin) {
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (w != persistentBadgeWindow && !w.hidden && w.bounds.size.width > 100) {
-                targetWin = w;
-                if (!activeScene) activeScene = w.windowScene;
-                break;
-            }
-        }
-    }
-    s_inInternalCall = NO;
-
-    if (liveVendorUUID) {
-        NSString *captured = [[liveVendorUUID UUIDString] uppercaseString];
-        if (captured.length >= 32) {
-            os_unfair_lock_lock(&s_idfvLock);
-            if (!origCraneIDFV) origCraneIDFV = captured;
-            if (!s_cachedSpoofedIDFV) s_cachedSpoofedIDFV = liveVendorUUID;
-            os_unfair_lock_unlock(&s_idfvLock);
-            if (!liveContainerProfile[@"idfv"] || [liveContainerProfile[@"idfv"] length] < 32) {
-                NSDictionary *snap = [liveContainerProfile copy];
-                liveContainerProfile[@"idfv"] = captured;
-                liveContainerProfile[@"craneOriginalIDFV"] = captured;
-                persistCurrentProfileToSandboxIfNeeded(snap);
-            }
-        }
-    }
-
-    if (!targetWin) {
-        if (attempt < 10) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                showStartupBannerAndPersistentIcon(attempt + 1);
+        if (attempt < 8) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                showOptionalDebugToast(attempt + 1);
             });
         }
         return;
     }
 
-    bannerShownThisSession = YES;
-    if (s_spoofLocation && s_cachedTimeZoneObj) {
-        s_inInternalCall = YES;
-        [NSTimeZone setDefaultTimeZone:s_cachedTimeZoneObj];
-        s_inInternalCall = NO;
-    }
-
-    NSDictionary *prof = liveContainerProfile;
-    NSString *cName = s_cachedContainerName ?: @"Default";
-    CGRect screenBounds = [UIScreen mainScreen].bounds;
-    BOOL tunnelUp = hasActiveUtunTunnelLive();
-    BOOL killSwitchTriggered = (s_shieldActive && s_spoofNetwork && !tunnelUp);
-
-    if (!persistentBadgeWindow) {
-        if (activeScene) {
-            persistentBadgeWindow = [[_UIStatusBarLocalOverlayWindow alloc] initWithWindowScene:activeScene];
-        } else {
-            persistentBadgeWindow = [[_UIStatusBarLocalOverlayWindow alloc] initWithFrame:screenBounds];
-        }
-        persistentBadgeWindow.frame = CGRectMake(0, 0, screenBounds.size.width, 92);
-        persistentBadgeWindow.backgroundColor = [UIColor clearColor];
-        persistentBadgeWindow.windowLevel = UIWindowLevelStatusBar + 100.0;
-        persistentBadgeWindow.userInteractionEnabled = NO;
-
-        UIViewController *rootVC = [[UIViewController alloc] init];
-        rootVC.view.backgroundColor = [UIColor clearColor];
-        rootVC.view.userInteractionEnabled = NO;
-        persistentBadgeWindow.rootViewController = rootVC;
-
-        persistentBadgePill = [[UILabel alloc] init];
-        persistentBadgePill.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightBold];
-        persistentBadgePill.textColor = [UIColor whiteColor];
-        persistentBadgePill.textAlignment = NSTextAlignmentCenter;
-        persistentBadgePill.layer.cornerRadius = 8.0;
-        persistentBadgePill.layer.borderWidth = 0.8;
-        persistentBadgePill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
-        persistentBadgePill.clipsToBounds = YES;
-
-        [rootVC.view addSubview:persistentBadgePill];
-        s_lastRenderedBadgeState = -1;
-        refreshBadgePillStateOnMain();
-        persistentBadgeWindow.hidden = NO;
-        startTunnelWatchdogTimer();
-    }
-
-    NSString *netMode = s_isCellularMode
-        ? [NSString stringWithFormat:@"4G: %@ (%@)", s_cachedCarrierName, prof[@"cellularLocalIP"] ?: @"CGNAT"]
-        : [NSString stringWithFormat:@"Wi-Fi (%@)", prof[@"localIP"] ?: @"LAN"];
-    int batPct = (int)(s_sessionBatteryBase * 100.0f);
-
-    UILabel *toast = [[UILabel alloc] initWithFrame:CGRectMake(16, 40, screenBounds.size.width - 32, 42)];
+    s_toastShownThisSession = YES;
+    CGRect bounds = targetWin.bounds;
+    UILabel *toast = [[UILabel alloc] initWithFrame:CGRectMake(20, 48, bounds.size.width - 40, 38)];
     toast.layer.cornerRadius = 10.0;
     toast.clipsToBounds = YES;
     toast.textAlignment = NSTextAlignmentCenter;
@@ -912,170 +482,229 @@ static void showStartupBannerAndPersistentIcon(int attempt) {
     toast.textColor = [UIColor whiteColor];
     toast.userInteractionEnabled = NO;
 
-    if (killSwitchTriggered) {
-        toast.backgroundColor = [UIColor colorWithRed:0.80 green:0.12 blue:0.12 alpha:0.96];
-        toast.text = [NSString stringWithFormat:@"⛔ %@ (SIN TUNEL IPV4) • Kill-Switch Activo\nEnciende Shadowrocket para habilitar conexion", cName];
-    } else if (s_shieldActive) {
-        toast.backgroundColor = [UIColor colorWithRed:0.06 green:0.48 blue:0.24 alpha:0.94];
-        toast.text = [NSString stringWithFormat:@"🛡️ %@ • %@ • Bat: %d%%\n%@ • %@",
-                      cName, netMode, batPct, prof[@"lastSyncedIP"] ?: @"TCP Puro", prof[@"timeZone"] ?: @""];
+    if (s_shieldActive) {
+        toast.backgroundColor = [UIColor colorWithRed:0.06 green:0.48 blue:0.24 alpha:0.92];
+        toast.text = [NSString stringWithFormat:@"IGFarmShield • %@\nTZ: %@ • Bat: %d%%",
+                      s_cachedContainerName,
+                      s_cachedTimeZoneObj ? s_cachedTimeZoneObj.name : @"Sistema",
+                      (int)(s_sessionBatteryBase * 100.0f)];
     } else {
-        toast.backgroundColor = [UIColor colorWithRed:0.45 green:0.45 blue:0.48 alpha:0.92];
-        toast.text = [NSString stringWithFormat:@"⚪ %@ • En Pausa Manual (Datos Nativos)", cName];
+        toast.backgroundColor = [UIColor colorWithRed:0.40 green:0.40 blue:0.44 alpha:0.90];
+        toast.text = [NSString stringWithFormat:@"IGFarmShield • %@ (En Pausa)", s_cachedContainerName];
     }
 
-    [persistentBadgeWindow.rootViewController.view addSubview:toast];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [UIView animateWithDuration:0.35 animations:^{
+    [targetWin addSubview:toast];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.3 animations:^{
             toast.alpha = 0.0;
-        } completion:^(BOOL f) {
+        } completion:^(BOOL finished) {
             [toast removeFromSuperview];
-            if (persistentBadgeWindow) {
-                persistentBadgeWindow.frame = CGRectMake(0, 0, screenBounds.size.width, 40);
-            }
         }];
     });
 }
 
 // ============================================================================
-// MODO INVISIBLE (RESPETANDO ___Crane_Containers Y APPGROUPS DE LA APP)
+// HOOKS C DE ESPACIO DE USUARIO (COHERENCIA CON OBJECTIVE-C)
 // ============================================================================
-static BOOL isHiddenPathForTargetAppC(const char *path) {
-    if (!path || !*path) return NO;
+static int writeStringToSysctlBuffer(const char *str, void *oldp, size_t *oldlenp) {
+    size_t len = strlen(str) + 1;
+    if (oldp == NULL) {
+        *oldlenp = len;
+        return 0;
+    }
+    if (*oldlenp < len) {
+        *oldlenp = len;
+        errno = ENOMEM;
+        return -1;
+    }
+    memcpy(oldp, str, len);
+    *oldlenp = len;
+    return 0;
+}
 
-    if (containsIgnoreCaseC(path, "cryptex")) return NO;
+static int writeBootTimeToSysctlBuffer(void *oldp, size_t *oldlenp) {
+    size_t len = sizeof(struct timeval);
+    if (oldp == NULL) {
+        *oldlenp = len;
+        return 0;
+    }
+    if (*oldlenp < len) {
+        *oldlenp = len;
+        errno = ENOMEM;
+        return -1;
+    }
+    struct timeval tv;
+    tv.tv_sec = s_spoofedBootSec;
+    tv.tv_usec = s_spoofedBootUsec;
+    memcpy(oldp, &tv, len);
+    *oldlenp = len;
+    return 0;
+}
 
-    if ((s_containerHomeLen > 0 && strncmp(path, s_containerHomePath, s_containerHomeLen) == 0) ||
-        containsIgnoreCaseC(path, "/Containers/Data/Application/") ||
-        containsIgnoreCaseC(path, "/Containers/Shared/AppGroup/") ||
-        containsIgnoreCaseC(path, "/Containers/Bundle/Application/") ||
-        strstr(path, "___Crane_Containers") != NULL) {
-        if (strstr(path, ".igshield_container") != NULL || containsIgnoreCaseC(path, "igfarmshield")) {
-            return YES;
+static int custom_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    if (!orig_sysctlbyname) return -1;
+    if (name && oldlenp && newp == NULL && !s_inInternalCall) {
+        ensureProfileReadyInline();
+        if (strcmp(name, "kern.bootsessionuuid") == 0 && s_spoofIDs && s_cachedBootUUIDC[0] != '\0') {
+            return writeStringToSysctlBuffer(s_cachedBootUUIDC, oldp, oldlenp);
         }
-        return NO;
-    }
-
-    if (containsIgnoreCaseC(path, "igfarmshield") || strstr(path, ".igshield_container") != NULL) {
-        return YES;
-    }
-
-    if (containsIgnoreCaseC(path, "crane.dylib") ||
-        containsIgnoreCaseC(path, "libcrane") ||
-        containsIgnoreCaseC(path, "cranegui") ||
-        containsIgnoreCaseC(path, "com.opa334.crane") ||
-        containsIgnoreCaseC(path, "/application support/crane") ||
-        containsIgnoreCaseC(path, "/library/crane")) {
-        return YES;
-    }
-
-    if (strncmp(path, "/var/jb", 7) == 0 ||
-        strncmp(path, "/private/var/jb", 15) == 0 ||
-        strncmp(path, "/private/preboot", 16) == 0 ||
-        containsIgnoreCaseC(path, "/applications/sileo.app") ||
-        containsIgnoreCaseC(path, "/applications/zebra.app") ||
-        containsIgnoreCaseC(path, "/applications/filza.app") ||
-        containsIgnoreCaseC(path, "/applications/cydia.app") ||
-        strncmp(path, "/Library/MobileSubstrate", 24) == 0 ||
-        containsIgnoreCaseC(path, "ellekit") ||
-        containsIgnoreCaseC(path, "choicy") ||
-        containsIgnoreCaseC(path, "shadow.dylib") ||
-        containsIgnoreCaseC(path, "sileo") ||
-        containsIgnoreCaseC(path, "filza") ||
-        containsIgnoreCaseC(path, "palera1n") ||
-        containsIgnoreCaseC(path, "dopamine") ||
-        containsIgnoreCaseC(path, "mobilesubstrate") ||
-        containsIgnoreCaseC(path, "substrate") ||
-        containsIgnoreCaseC(path, "substitute") ||
-        containsIgnoreCaseC(path, "tweakinject") ||
-        containsIgnoreCaseC(path, "apt/sources.list")) {
-        return YES;
-    }
-    return NO;
-}
-
-%hook NSData
-+ (instancetype)dataWithContentsOfFile:(NSString *)path {
-    ensureProfileReadyInline();
-    if (s_spoofSecurity && !s_inInternalCall && path && isHiddenPathForTargetAppC([path UTF8String])) {
-        return nil;
-    }
-    return %orig;
-}
-+ (instancetype)dataWithContentsOfFile:(NSString *)path options:(NSDataReadingOptions)readOptionsMask error:(NSError * _Nullable *)errorPtr {
-    ensureProfileReadyInline();
-    if (s_spoofSecurity && !s_inInternalCall && path && isHiddenPathForTargetAppC([path UTF8String])) {
-        if (errorPtr) *errorPtr = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        return nil;
-    }
-    return %orig;
-}
-%end
-
-%hook UIViewController
-- (void)presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
-    ensureProfileReadyInline();
-    if ((s_spoofSecurity || s_spoofIDs) && [viewControllerToPresent isKindOfClass:[UIAlertController class]]) {
-        UIAlertController *ac = (UIAlertController *)viewControllerToPresent;
-        NSString *t = [ac.title ?: @"" lowercaseString];
-        NSString *m = [ac.message ?: @"" lowercaseString];
-        if ([t containsString:@"apple id"] || [t containsString:@"icloud"] ||
-            [m containsString:@"apple id"] || [m containsString:@"icloud"]) {
-            if (completion) completion();
-            return;
+        if (strcmp(name, "kern.boottime") == 0 && (s_spoofIDs || s_spoofHardware) && s_spoofedBootSec > 0) {
+            return writeBootTimeToSysctlBuffer(oldp, oldlenp);
+        }
+        if (strcmp(name, "kern.hostname") == 0 && (s_spoofIDs || s_spoofHardware)) {
+            return writeStringToSysctlBuffer("iPhone", oldp, oldlenp);
         }
     }
-    %orig;
+    return orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
 }
-%end
 
+static int custom_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    if (!orig_sysctl) return -1;
+    if (name && namelen == 2 && name[0] == CTL_KERN && oldlenp && newp == NULL && !s_inInternalCall) {
+        ensureProfileReadyInline();
+        if (name[1] == KERN_BOOTTIME && (s_spoofIDs || s_spoofHardware) && s_spoofedBootSec > 0) {
+            return writeBootTimeToSysctlBuffer(oldp, oldlenp);
+        }
+        if (name[1] == KERN_HOSTNAME && (s_spoofIDs || s_spoofHardware)) {
+            return writeStringToSysctlBuffer("iPhone", oldp, oldlenp);
+        }
+    }
+    return orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
+}
+
+static int custom_gethostname(char *name, size_t namelen) {
+    if (!orig_gethostname) return -1;
+    if (name && namelen > 0 && !s_inInternalCall) {
+        ensureProfileReadyInline();
+        if (s_spoofIDs || s_spoofHardware) {
+            strlcpy(name, "iPhone", namelen);
+            return 0;
+        }
+    }
+    return orig_gethostname(name, namelen);
+}
+
+static CFTimeZoneRef custom_CFTimeZoneCopySystem(void) {
+    if (!s_inInternalCall) {
+        ensureProfileReadyInline();
+        if (s_spoofLocation && s_cachedCFTimeZone) {
+            return (CFTimeZoneRef)CFRetain(s_cachedCFTimeZone);
+        }
+    }
+    return orig_CFTimeZoneCopySystem ? orig_CFTimeZoneCopySystem() : NULL;
+}
+
+static CFTimeZoneRef custom_CFTimeZoneCopyDefault(void) {
+    if (!s_inInternalCall) {
+        ensureProfileReadyInline();
+        if (s_spoofLocation && s_cachedCFTimeZone) {
+            return (CFTimeZoneRef)CFRetain(s_cachedCFTimeZone);
+        }
+    }
+    return orig_CFTimeZoneCopyDefault ? orig_CFTimeZoneCopyDefault() : NULL;
+}
+
+static CFLocaleRef custom_CFLocaleCopyCurrent(void) {
+    if (!s_inInternalCall) {
+        ensureProfileReadyInline();
+        if (s_spoofLocation && s_cachedCFLocale) {
+            return (CFLocaleRef)CFRetain(s_cachedCFLocale);
+        }
+    }
+    return orig_CFLocaleCopyCurrent ? orig_CFLocaleCopyCurrent() : NULL;
+}
+
+// ============================================================================
+// HOOKS OBJECTIVE-C (AISLAMIENTO POR CONTENEDOR)
+// ============================================================================
 %hook UIApplication
 - (instancetype)init {
     ensureProfileReadyInline();
     return %orig;
 }
-- (BOOL)canOpenURL:(NSURL *)url {
+%end
+
+%hook UIDevice
+- (NSString *)name {
     ensureProfileReadyInline();
-    if (s_spoofSecurity && url && url.scheme) {
-        NSString *s = url.scheme.lowercaseString;
-        if ([@[@"sileo", @"zbra", @"filza", @"cydia", @"palera1n", @"dopamine", @"santander"] containsObject:s]) {
-            return NO;
-        }
-    }
-    return %orig;
+    if (!s_spoofHardware && !s_spoofIDs) return %orig;
+    return @"iPhone";
 }
-- (NSArray<UIWindow *> *)windows {
-    NSArray<UIWindow *> *orig = %orig;
-    if (!persistentBadgeWindow || s_inInternalCall || !orig) return orig;
-    if (![orig containsObject:persistentBadgeWindow]) return orig;
-    NSMutableArray<UIWindow *> *filtered = [orig mutableCopy];
-    [filtered removeObject:persistentBadgeWindow];
-    return filtered;
+- (float)batteryLevel {
+    ensureProfileReadyInline();
+    if (!s_spoofHardware || s_inInternalCall) return %orig;
+    if (![self isBatteryMonitoringEnabled]) return -1.0f;
+
+    NSTimeInterval elapsedMinutes = (CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970 - s_sessionStartEpoch) / 60.0;
+    if (elapsedMinutes < 0.0) elapsedMinutes = 0.0;
+    float drop = (float)((int)(elapsedMinutes / 12.0)) * 0.01f;
+    return MAX(0.15f, s_sessionBatteryBase - drop);
+}
+- (UIDeviceBatteryState)batteryState {
+    ensureProfileReadyInline();
+    if (!s_spoofHardware || s_inInternalCall) return %orig;
+    if (![self isBatteryMonitoringEnabled]) return UIDeviceBatteryStateUnknown;
+    return UIDeviceBatteryStateUnplugged;
 }
 %end
 
-%hook UIWindowScene
-- (NSArray<UIWindow *> *)windows {
-    NSArray<UIWindow *> *orig = %orig;
-    if (!persistentBadgeWindow || s_inInternalCall || !orig) return orig;
-    if (![orig containsObject:persistentBadgeWindow]) return orig;
-    NSMutableArray<UIWindow *> *filtered = [orig mutableCopy];
-    [filtered removeObject:persistentBadgeWindow];
-    return filtered;
+%hook AVAudioSession
+- (float)outputVolume {
+    ensureProfileReadyInline();
+    if (!s_spoofHardware || s_inInternalCall) return %orig;
+    return s_sessionVolume;
+}
+%end
+
+%hook UIScreen
+- (CGFloat)brightness {
+    ensureProfileReadyInline();
+    if (!s_spoofHardware || s_inInternalCall) return %orig;
+    return s_sessionBrightness;
 }
 %end
 
 %hook UIPasteboard
 - (NSInteger)changeCount {
     ensureProfileReadyInline();
-    if (!s_spoofSecurity) return %orig;
+    if (!s_spoofHardware && !s_spoofSecurity) return %orig;
     return s_sessionPasteboardCount;
 }
 %end
 
-// ============================================================================
-// ZONA HORARIA E IDIOMA POR CONTENEDOR (LECTURA O(1) INMUTABLE)
-// ============================================================================
+%hook NSProcessInfo
+- (NSString *)hostName {
+    ensureProfileReadyInline();
+    if (s_spoofIDs || s_spoofHardware) {
+        return @"iPhone.local";
+    }
+    return %orig;
+}
+- (NSTimeInterval)systemUptime {
+    ensureProfileReadyInline();
+    if ((s_spoofIDs || s_spoofHardware) && s_spoofedBootSec > 0 && !s_inInternalCall) {
+        return computeSpoofedSystemUptime();
+    }
+    return %orig;
+}
+- (NSDictionary<NSString *, NSString *> *)environment {
+    ensureProfileReadyInline();
+    NSDictionary *orig = %orig;
+    if (!s_spoofSecurity || !orig || s_inInternalCall) return orig;
+
+    NSMutableDictionary *cleanEnv = [orig mutableCopy];
+    for (NSString *k in [orig allKeys]) {
+        if ([k isEqualToString:@"DYLD_INSERT_LIBRARIES"] ||
+            [k isEqualToString:@"_MSSafeMode"] ||
+            [k isEqualToString:@"_SafeMode"] ||
+            [k hasPrefix:@"CRANE_"]) {
+            [cleanEnv removeObjectForKey:k];
+        }
+    }
+    return cleanEnv;
+}
+%end
+
 %hook NSTimeZone
 + (NSTimeZone *)systemTimeZone {
     ensureProfileReadyInline();
@@ -1112,510 +741,60 @@ static BOOL isHiddenPathForTargetAppC(const char *path) {
 }
 %end
 
-// ============================================================================
-// COHERENCIA DE RED, KILL-SWITCH C++/POSIX, CARRIER SINTETICO Y GETIFADDRS
-// ============================================================================
-static int custom_getaddrinfo(const char *hostname, const char *servname, const struct addrinfo *hints, struct addrinfo **res) {
-    if (!orig_getaddrinfo) return EAI_FAIL;
-    if (!s_inInternalCall) {
-        ensureProfileReadyInline();
-        if (s_spoofNetwork && !hasActiveUtunTunnelCached()) {
-            return EAI_NONAME;
-        }
-    }
-    return orig_getaddrinfo(hostname, servname, hints, res);
-}
-
-static Boolean custom_SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef target, SCNetworkReachabilityFlags *flags) {
-    if (!orig_SCNetworkReachabilityGetFlags) return FALSE;
-    Boolean ok = orig_SCNetworkReachabilityGetFlags(target, flags);
-    if (!ok || !flags || s_inInternalCall) return ok;
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return ok;
-
-    if (!hasActiveUtunTunnelCached()) {
-        *flags = 0;
-        return TRUE;
-    }
-
-    *flags &= ~((SCNetworkReachabilityFlags)kSCNetworkReachabilityFlagsTransientConnection);
-    if ((*flags & kSCNetworkReachabilityFlagsReachable) != 0) {
-        if (s_isCellularMode) {
-            *flags |= kSCNetworkReachabilityFlagsIsWWAN;
-        } else {
-            *flags &= ~((SCNetworkReachabilityFlags)kSCNetworkReachabilityFlagsIsWWAN);
-        }
-    }
-    return ok;
-}
-
-%hook NSMutableURLRequest
-- (void)setAssumesHTTP3Capable:(BOOL)capable {
-    ensureProfileReadyInline();
-    if (s_spoofNetwork) {
-        %orig(NO);
-        return;
-    }
-    %orig(capable);
-}
-- (BOOL)assumesHTTP3Capable {
-    ensureProfileReadyInline();
-    if (s_spoofNetwork) return NO;
-    return %orig;
-}
-%end
-
-%hook NSURLSessionConfiguration
-- (NSDictionary *)connectionProxyDictionary {
-    ensureProfileReadyInline();
-    NSDictionary *orig = %orig;
-    if (s_spoofNetwork && !s_inInternalCall) {
-        if (!hasActiveUtunTunnelCached()) {
-            return @{
-                @"HTTPEnable": @1,
-                @"HTTPProxy": @"127.0.0.1",
-                @"HTTPPort": @9,
-                @"HTTPSEnable": @1,
-                @"HTTPSProxy": @"127.0.0.1",
-                @"HTTPSPort": @9
-            };
-        }
-    }
-    return orig;
-}
-%end
-
-static CTCarrier *sharedSyntheticCarrier(void) {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        s_syntheticCarrier = [[CTCarrier alloc] init];
-    });
-    return s_syntheticCarrier;
-}
-
-%hook CTCarrier
-- (NSString *)carrierName {
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return %orig;
-    if (!s_isCellularMode) return nil;
-    return s_cachedCarrierName;
-}
-- (NSString *)mobileCountryCode {
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return %orig;
-    if (!s_isCellularMode) return nil;
-    return s_cachedCarrierMCC;
-}
-- (NSString *)mobileNetworkCode {
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return %orig;
-    if (!s_isCellularMode) return nil;
-    return s_cachedCarrierMNC;
-}
-- (NSString *)isoCountryCode {
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return %orig;
-    if (!s_isCellularMode) return nil;
-    return s_cachedCarrierISO;
-}
-- (BOOL)allowsVOIP { return YES; }
-%end
-
-%hook CTTelephonyNetworkInfo
-- (CTCarrier *)subscriberCellularProvider {
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return %orig;
-    if (!s_isCellularMode) return nil;
-    return %orig ?: sharedSyntheticCarrier();
-}
-- (NSDictionary<NSString *, CTCarrier *> *)serviceSubscriberCellularProviders {
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return %orig;
-    if (!s_isCellularMode) return @{};
-    NSDictionary *orig = %orig;
-    if (orig && orig.count > 0) return orig;
-    return @{@"0000000100000001": sharedSyntheticCarrier()};
-}
-- (NSString *)currentRadioAccessTechnology {
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return %orig;
-    if (!s_isCellularMode) return nil;
-    return CTRadioAccessTechnologyLTE;
-}
-- (NSDictionary<NSString *, NSString *> *)serviceCurrentRadioAccessTechnology {
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return %orig;
-    if (!s_isCellularMode) return nil;
-    return @{@"0000000100000001": CTRadioAccessTechnologyLTE};
-}
-%end
-
-static void writeSockaddrInAddrSafely(struct sockaddr *sa, in_addr_t ipv4NetOrder) {
-    if (!sa || sa->sa_family != AF_INET) return;
-    memcpy((char *)sa + offsetof(struct sockaddr_in, sin_addr), &ipv4NetOrder, sizeof(in_addr_t));
-}
-
-static void applySpoofedCellularNode(struct ifaddrs *node) {
-    if (!node || s_spoofedCellularAddr == 0) return;
-    node->ifa_name = (char *)"pdp_ip0";
-    writeSockaddrInAddrSafely(node->ifa_addr, s_spoofedCellularAddr);
-    writeSockaddrInAddrSafely(node->ifa_netmask, htonl(0xFFFFFFFFU));
-    if (node->ifa_dstaddr && node->ifa_dstaddr->sa_family == AF_INET) {
-        node->ifa_flags = (node->ifa_flags & ~((unsigned int)IFF_BROADCAST)) | (unsigned int)IFF_POINTOPOINT;
-        writeSockaddrInAddrSafely(node->ifa_dstaddr, s_spoofedCellularAddr);
-    }
-}
-
-static void applySpoofedWifiLanNode(struct ifaddrs *node) {
-    if (!node || s_spoofedLanAddr == 0) return;
-    writeSockaddrInAddrSafely(node->ifa_addr, s_spoofedLanAddr);
-    writeSockaddrInAddrSafely(node->ifa_netmask, s_spoofedLanMask);
-    writeSockaddrInAddrSafely(node->ifa_dstaddr, s_spoofedLanBcast);
-}
-
-static int custom_getifaddrs(struct ifaddrs **ifap) {
-    if (!orig_getifaddrs) return -1;
-    int res = orig_getifaddrs(ifap);
-    if (res != 0 || !ifap || !*ifap || s_inInternalCall) return res;
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return res;
-
-    BOOL tunnelUp = hasActiveUtunTunnelCached();
-    if (!tunnelUp) {
-        struct ifaddrs *head = *ifap;
-        if (head && head->ifa_name) {
-            head->ifa_name = (char *)"lo0";
-            head->ifa_flags &= ~((unsigned int)IFF_UP);
-        }
-        if (head) head->ifa_next = NULL;
-        return res;
-    }
-
-    BOOL hasLiveCellularIPv4 = NO;
-    for (struct ifaddrs *scan = *ifap; scan != NULL; scan = scan->ifa_next) {
-        if (scan->ifa_name && strcmp(scan->ifa_name, "pdp_ip0") == 0 &&
-            (scan->ifa_flags & IFF_UP) && scan->ifa_addr && scan->ifa_addr->sa_family == AF_INET) {
-            struct sockaddr_in sin;
-            memcpy(&sin, scan->ifa_addr, sizeof(sin));
-            if (sin.sin_addr.s_addr != 0) {
-                hasLiveCellularIPv4 = YES;
-                break;
-            }
-        }
-    }
-
-    struct ifaddrs *head = *ifap;
-    if (head && head->ifa_name) {
-        if (isTunnelInterfaceNameC(head->ifa_name)) {
-            head->ifa_name = (char *)"lo0";
-            head->ifa_flags &= ~IFF_POINTOPOINT;
-        } else if (strcmp(head->ifa_name, "en0") == 0) {
-            if (s_isCellularMode) {
-                if (!hasLiveCellularIPv4 && head->ifa_addr && head->ifa_addr->sa_family == AF_INET) {
-                    applySpoofedCellularNode(head);
-                } else {
-                    head->ifa_name = (char *)"lo0";
-                }
-            } else if (head->ifa_addr && head->ifa_addr->sa_family == AF_INET) {
-                applySpoofedWifiLanNode(head);
-            }
-        }
-    }
-
-    struct ifaddrs *prev = head;
-    struct ifaddrs *curr = head ? head->ifa_next : NULL;
-
-    while (curr != NULL) {
-        BOOL shouldHide = NO;
-        if (curr->ifa_name) {
-            if (isTunnelInterfaceNameC(curr->ifa_name)) {
-                shouldHide = YES;
-            } else if (s_isCellularMode && isSecondaryWifiInterfaceNameC(curr->ifa_name)) {
-                shouldHide = YES;
-            } else if (strcmp(curr->ifa_name, "en0") == 0) {
-                if (s_isCellularMode) {
-                    if (hasLiveCellularIPv4) {
-                        shouldHide = YES;
-                    } else if (curr->ifa_addr && curr->ifa_addr->sa_family == AF_INET) {
-                        applySpoofedCellularNode(curr);
-                    } else {
-                        shouldHide = YES;
-                    }
-                } else {
-                    if (curr->ifa_addr && curr->ifa_addr->sa_family == AF_INET) {
-                        applySpoofedWifiLanNode(curr);
-                    } else if (curr->ifa_addr && curr->ifa_addr->sa_family == AF_INET6) {
-                        shouldHide = YES;
-                    }
-                }
-            } else if (strncmp(curr->ifa_name, "pdp_ip", 6) == 0) {
-                if (!s_isCellularMode) {
-                    shouldHide = YES;
-                } else if (curr->ifa_addr && curr->ifa_addr->sa_family == AF_INET) {
-                    applySpoofedCellularNode(curr);
-                } else if (curr->ifa_addr && curr->ifa_addr->sa_family == AF_INET6) {
-                    shouldHide = YES;
-                }
-            } else if (curr->ifa_addr && curr->ifa_addr->sa_family == AF_INET6 && strcmp(curr->ifa_name, "lo0") != 0) {
-                shouldHide = YES;
-            }
-        }
-
-        if (shouldHide) {
-            prev->ifa_next = curr->ifa_next;
-        } else {
-            prev = curr;
-        }
-        curr = curr->ifa_next;
-    }
-
-    return res;
-}
-
-static CFDictionaryRef custom_CNCopyCurrentNetworkInfo(CFStringRef interfaceName) {
-    if (!orig_CNCopyCurrentNetworkInfo) return NULL;
-    if (s_inInternalCall) return orig_CNCopyCurrentNetworkInfo(interfaceName);
-    ensureProfileReadyInline();
-    if (!s_spoofNetwork) return orig_CNCopyCurrentNetworkInfo(interfaceName);
-    if (s_isCellularMode) return NULL;
-    NSDictionary *fakeWifi = @{
-        @"SSID": s_cachedSSID ?: @"HomeWiFi-5G",
-        @"BSSID": s_cachedBSSID ?: @"a4:83:e7:21:9a:10",
-        @"SSIDDATA": s_cachedSSIDData ?: [NSData data]
-    };
-    return (__bridge_retained CFDictionaryRef)fakeWifi;
-}
-
-// ============================================================================
-// TELEMETRIA ORGANICA, F_FSID APFS AISLADO Y RELOJ MONOTONICO O(1)
-// ============================================================================
-%hook UIDevice
-- (NSString *)name {
-    ensureProfileReadyInline();
-    if (!s_spoofHardware) return %orig;
-    return @"iPhone";
-}
-- (NSUUID *)identifierForVendor {
-    ensureProfileReadyInline();
-    NSUUID *origUUID = %orig;
-    if (origUUID) {
-        os_unfair_lock_lock(&s_idfvLock);
-        if (!origCraneIDFV) {
-            origCraneIDFV = [[origUUID UUIDString] uppercaseString];
-        }
-        if (!s_cachedSpoofedIDFV) {
-            s_cachedSpoofedIDFV = origUUID;
-        }
-        NSUUID *retUUID = s_spoofIDs ? (s_cachedSpoofedIDFV ?: origUUID) : origUUID;
-        os_unfair_lock_unlock(&s_idfvLock);
-        return retUUID;
-    }
-    if (s_spoofIDs) {
-        os_unfair_lock_lock(&s_idfvLock);
-        NSUUID *retUUID = s_cachedSpoofedIDFV;
-        os_unfair_lock_unlock(&s_idfvLock);
-        if (retUUID) return retUUID;
-    }
-    return origUUID;
-}
-- (float)batteryLevel {
-    ensureProfileReadyInline();
-    if (!s_spoofHardware) return %orig;
-    NSTimeInterval elapsedMinutes = (CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970 - sessionStartTimestamp) / 60.0;
-    if (elapsedMinutes < 0.0) elapsedMinutes = 0.0;
-    float drop = (float)((int)(elapsedMinutes / 12.0)) * 0.01f;
-    return MAX(0.15f, s_sessionBatteryBase - drop);
-}
-- (UIDeviceBatteryState)batteryState {
-    ensureProfileReadyInline();
-    if (!s_spoofHardware) return %orig;
-    return UIDeviceBatteryStateUnplugged;
-}
-%end
-
-%hook AVAudioSession
-- (float)outputVolume {
-    ensureProfileReadyInline();
-    if (!s_spoofHardware) return %orig;
-    return s_sessionVolume;
-}
-%end
-
-static unsigned long long currentSmoothFreeDiskBytesC(void) {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    double elapsed = (double)tv.tv_sec - sessionStartTimestamp;
-    if (elapsed < 0.0) elapsed = 0.0;
-    unsigned long long consumed = (unsigned long long)(elapsed * 2048.0);
-    unsigned long long cap = 16ULL * 1024ULL * 1024ULL;
-    if (consumed > cap) consumed = cap;
-    return (s_cachedFreeBytesBase > consumed) ? (s_cachedFreeBytesBase - consumed) : s_cachedFreeBytesBase;
-}
-
+// Ocultar unicamente nuestro archivo local dentro de Library/ del contenedor
 %hook NSFileManager
-- (NSDictionary<NSFileAttributeKey, id> *)attributesOfFileSystemForPath:(NSString *)path error:(NSError * _Nullable *)error {
-    ensureProfileReadyInline();
-    NSDictionary *orig = %orig;
-    if ((!s_spoofHardware && !s_spoofIDs) || !orig || s_inInternalCall) {
-        return orig;
-    }
-    NSMutableDictionary *modified = [orig mutableCopy];
-    if (s_spoofHardware && s_cachedFreeBytesBase > 0) {
-        unsigned long long freeB = currentSmoothFreeDiskBytesC();
-        unsigned long long totalB = [orig[NSFileSystemSize] unsignedLongLongValue];
-        if (totalB > 0) {
-            unsigned long long maxFreeB = (totalB * 85ULL) / 100ULL;
-            if (freeB > maxFreeB) freeB = maxFreeB;
-        }
-        modified[NSFileSystemFreeSize] = @(freeB);
-    }
-    if ((s_spoofIDs || s_spoofHardware) && s_spoofedFsid0 != 0) {
-        modified[NSFileSystemNumber] = @((unsigned long)s_spoofedFsid0);
-    }
-    return modified;
-}
 - (BOOL)fileExistsAtPath:(NSString *)path {
     ensureProfileReadyInline();
-    if (s_spoofSecurity && !s_inInternalCall && path && isHiddenPathForTargetAppC([path UTF8String])) {
-        return NO;
-    }
+    if (s_spoofSecurity && !s_inInternalCall && isOwnConfigPath(path)) return NO;
     return %orig;
 }
 - (BOOL)fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
     ensureProfileReadyInline();
-    if (s_spoofSecurity && !s_inInternalCall && path && isHiddenPathForTargetAppC([path UTF8String])) {
-        return NO;
-    }
-    return %orig;
-}
-- (NSArray<NSString *> *)contentsOfDirectoryAtPath:(NSString *)path error:(NSError * _Nullable *)error {
-    ensureProfileReadyInline();
-    if (s_spoofSecurity && !s_inInternalCall && path && isHiddenPathForTargetAppC([path UTF8String])) {
-        if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        return nil;
-    }
+    if (s_spoofSecurity && !s_inInternalCall && isOwnConfigPath(path)) return NO;
     return %orig;
 }
 - (NSDictionary<NSFileAttributeKey, id> *)attributesOfItemAtPath:(NSString *)path error:(NSError * _Nullable *)error {
     ensureProfileReadyInline();
-    if (s_spoofSecurity && !s_inInternalCall && path && isHiddenPathForTargetAppC([path UTF8String])) {
+    if (s_spoofSecurity && !s_inInternalCall && isOwnConfigPath(path)) {
         if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
         return nil;
     }
     return %orig;
 }
-%end
+- (NSArray<NSString *> *)contentsOfDirectoryAtPath:(NSString *)path error:(NSError * _Nullable *)error {
+    NSArray<NSString *> *orig = %orig;
+    ensureProfileReadyInline();
+    if (!s_spoofSecurity || s_inInternalCall || !orig || orig.count == 0) return orig;
+    if (![orig containsObject:LOCAL_PROFILE_FILENAME]) return orig;
 
-%hook NSURL
-- (BOOL)checkResourceIsReachableAndReturnError:(NSError * _Nullable *)error {
-    ensureProfileReadyInline();
-    if (s_spoofSecurity && !s_inInternalCall && [self isFileURL]) {
-        NSString *p = [self path];
-        if (p && isHiddenPathForTargetAppC([p UTF8String])) {
-            if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-            return NO;
-        }
-    }
-    return %orig;
-}
-%end
-
-%hook NSProcessInfo
-- (NSString *)hostName {
-    ensureProfileReadyInline();
-    if (s_spoofHardware || s_spoofIDs) {
-        return @"iphone.local";
-    }
-    return %orig;
-}
-- (NSTimeInterval)systemUptime {
-    ensureProfileReadyInline();
-    if ((s_spoofIDs || s_spoofHardware) && s_spoofedBootSec > 0 && !s_inInternalCall) {
-        return spoofedSystemUptime();
-    }
-    return %orig;
-}
-- (NSDictionary<NSString *, NSString *> *)environment {
-    ensureProfileReadyInline();
-    NSDictionary *orig = %orig;
-    if (!s_spoofSecurity || !orig || s_inInternalCall) {
-        return orig;
-    }
-    NSMutableDictionary *cleanEnv = [orig mutableCopy];
-    for (NSString *k in [orig allKeys]) {
-        if ([k isEqualToString:@"DYLD_INSERT_LIBRARIES"] ||
-            [k isEqualToString:@"_MSSafeMode"] ||
-            [k isEqualToString:@"_SafeMode"] ||
-            [k isEqualToString:@"TZ"] ||
-            [k hasPrefix:@"CRANE_"]) {
-            [cleanEnv removeObjectForKey:k];
-        }
-    }
-    return cleanEnv;
-}
-%end
-
-static int custom_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
-    if (!orig_sysctlbyname) return -1;
-    int ret = orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
-    if (ret == 0 && name && oldlenp && !s_inInternalCall) {
-        ensureProfileReadyInline();
-        if (strcmp(name, "kern.bootsessionuuid") == 0 && s_spoofIDs && s_cachedBootUUIDC[0] != '\0') {
-            size_t len = strlen(s_cachedBootUUIDC) + 1;
-            if (oldp && *oldlenp >= len) memcpy(oldp, s_cachedBootUUIDC, len);
-            *oldlenp = len;
-        } else if (strcmp(name, "kern.boottime") == 0 && (s_spoofIDs || s_spoofHardware) && s_spoofedBootSec > 0) {
-            struct timeval tv;
-            tv.tv_sec = s_spoofedBootSec;
-            tv.tv_usec = s_spoofedBootUsec;
-            if (oldp && *oldlenp >= sizeof(struct timeval)) {
-                memcpy(oldp, &tv, sizeof(struct timeval));
-            }
-            *oldlenp = sizeof(struct timeval);
-        } else if (strcmp(name, "kern.hostname") == 0 && (s_spoofHardware || s_spoofIDs)) {
-            static const char *cleanHost = "iPhone";
-            size_t len = strlen(cleanHost) + 1;
-            if (oldp && *oldlenp >= len) memcpy(oldp, cleanHost, len);
-            *oldlenp = len;
-        }
-    }
-    return ret;
-}
-
-%hook UIScreen
-- (CGFloat)brightness {
-    ensureProfileReadyInline();
-    if (!s_spoofHardware) return %orig;
-    return s_sessionBrightness;
-}
-- (BOOL)isCaptured {
-    ensureProfileReadyInline();
-    if (!s_spoofSecurity) return %orig;
-    return NO;
+    NSMutableArray<NSString *> *filtered = [orig mutableCopy];
+    [filtered removeObject:LOCAL_PROFILE_FILENAME];
+    return filtered;
 }
 %end
 
 %ctor {
-    // 1. Instalar hooks de librerias C de usuario (con validacion de punteros orig_*)
-    void *symGetifaddrs = dlsym(RTLD_DEFAULT, "getifaddrs");
-    if (symGetifaddrs) MSHookFunction(symGetifaddrs, (void *)custom_getifaddrs, (void **)&orig_getifaddrs);
-
-    void *symGetaddrinfo = dlsym(RTLD_DEFAULT, "getaddrinfo");
-    if (symGetaddrinfo) MSHookFunction(symGetaddrinfo, (void *)custom_getaddrinfo, (void **)&orig_getaddrinfo);
-
     void *symSysctlbyname = dlsym(RTLD_DEFAULT, "sysctlbyname");
     if (symSysctlbyname) MSHookFunction(symSysctlbyname, (void *)custom_sysctlbyname, (void **)&orig_sysctlbyname);
 
-    void *symCNCopy = dlsym(RTLD_DEFAULT, "CNCopyCurrentNetworkInfo");
-    if (symCNCopy) MSHookFunction(symCNCopy, (void *)custom_CNCopyCurrentNetworkInfo, (void **)&orig_CNCopyCurrentNetworkInfo);
+    void *symSysctl = dlsym(RTLD_DEFAULT, "sysctl");
+    if (symSysctl) MSHookFunction(symSysctl, (void *)custom_sysctl, (void **)&orig_sysctl);
 
-    void *symReachFlags = dlsym(RTLD_DEFAULT, "SCNetworkReachabilityGetFlags");
-    if (symReachFlags) MSHookFunction(symReachFlags, (void *)custom_SCNetworkReachabilityGetFlags, (void **)&orig_SCNetworkReachabilityGetFlags);
+    void *symGethostname = dlsym(RTLD_DEFAULT, "gethostname");
+    if (symGethostname) MSHookFunction(symGethostname, (void *)custom_gethostname, (void **)&orig_gethostname);
 
-    // 2. Activar hooks de Objective-C (ensureProfileReadyInline inicializa tras Crane con barrera atomica)
+    void *symCFTimeZoneSys = dlsym(RTLD_DEFAULT, "CFTimeZoneCopySystem");
+    if (symCFTimeZoneSys) MSHookFunction(symCFTimeZoneSys, (void *)custom_CFTimeZoneCopySystem, (void **)&orig_CFTimeZoneCopySystem);
+
+    void *symCFTimeZoneDef = dlsym(RTLD_DEFAULT, "CFTimeZoneCopyDefault");
+    if (symCFTimeZoneDef) MSHookFunction(symCFTimeZoneDef, (void *)custom_CFTimeZoneCopyDefault, (void **)&orig_CFTimeZoneCopyDefault);
+
+    void *symCFLocaleCur = dlsym(RTLD_DEFAULT, "CFLocaleCopyCurrent");
+    if (symCFLocaleCur) MSHookFunction(symCFLocaleCur, (void *)custom_CFLocaleCopyCurrent, (void **)&orig_CFLocaleCopyCurrent);
+
     %init;
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        showStartupBannerAndPersistentIcon(0);
+        showOptionalDebugToast(0);
     });
 }
