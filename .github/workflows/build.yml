@@ -7,16 +7,6 @@ on:
       - "*.md"
   pull_request:
   workflow_dispatch:
-    inputs:
-      runner:
-        description: "Runner de macOS"
-        required: false
-        default: "macos-15-intel"
-        type: choice
-        options:
-          - macos-15-intel
-          - macos-26-intel
-          - macos-15
 
 permissions:
   contents: read
@@ -27,7 +17,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
 
     steps:
@@ -37,40 +27,55 @@ jobs:
       - name: Set Theos path
         run: echo "THEOS=$RUNNER_TEMP/theos" >> "$GITHUB_ENV"
 
-      - name: Cache Theos and iOS 16.5 SDK
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl dpkg fakeroot git \
+            librsvg2-bin perl rsync unzip xz-utils
+
+      - name: Cache Theos, toolchain and iOS 16.5 SDK
         id: cache-theos
         uses: actions/cache@v4
         with:
           path: ${{ env.THEOS }}
-          key: theos-ios16.5-sdk-${{ runner.os }}-${{ runner.arch }}-v1
+          key: theos-linux-ubuntu24-ios16.5-v1
 
-      - name: Setup Theos and iOS 16.5 SDK
+      - name: Setup Theos and Linux iOS toolchain
         if: steps.cache-theos.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEBIAN_FRONTEND: noninteractive
         run: |
           set -euo pipefail
-          rm -rf "$THEOS"
-          git clone --recursive --depth=1 --shallow-submodules https://github.com/theos/theos.git "$THEOS"
-          mkdir -p "$THEOS/sdks"
-          gh release download --repo theos/sdks --pattern "iPhoneOS16.5.sdk.tar.xz" --dir "$RUNNER_TEMP"
-          tar -xf "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" -C "$THEOS/sdks"
-          rm -f "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz"
-
-      - name: Install packaging dependencies
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_INSTALL_CLEANUP: 1
-          HOMEBREW_NO_ENV_HINTS: 1
-        run: |
-          set -euo pipefail
-          MISSING=()
-          command -v ldid &>/dev/null || MISSING+=(ldid)
-          command -v xz &>/dev/null || MISSING+=(xz)
-          command -v dpkg-deb &>/dev/null || MISSING+=(dpkg)
-          if [ "${#MISSING[@]}" -gt 0 ]; then
-            brew install "${MISSING[@]}"
+          rm -rf "$THEOS" "$HOME/theos"
+          curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos -o "$RUNNER_TEMP/install-theos"
+          THEOS="$THEOS" bash "$RUNNER_TEMP/install-theos" < /dev/null
+          if [ ! -d "$THEOS/makefiles" ] && [ -d "$HOME/theos/makefiles" ]; then
+            mv "$HOME/theos" "$THEOS"
           fi
+          mkdir -p "$THEOS/sdks"
+          if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            gh release download --repo theos/sdks --pattern "iPhoneOS16.5.sdk.tar.xz" --dir "$RUNNER_TEMP"
+            tar -xf "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" -C "$THEOS/sdks"
+            rm -f "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz"
+          fi
+
+      - name: Generate preference icons on Linux
+        run: |
+          set -euo pipefail
+          cat <<'EOF' > "$RUNNER_TEMP/icon.svg"
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+            <rect width="100" height="100" rx="22" fill="#141A38"/>
+            <path d="M24 78 L24 44 A26 26 0 0 1 76 44 L76 78 L67 69 L58 78 L50 69 L42 78 L33 69 Z" fill="#FFFFFF"/>
+            <ellipse cx="40" cy="44.5" rx="5" ry="6.5" fill="#141A38"/>
+            <ellipse cx="60" cy="44.5" rx="5" ry="6.5" fill="#141A38"/>
+          </svg>
+          EOF
+          rsvg-convert -w 29 -h 29 "$RUNNER_TEMP/icon.svg" -o igfarmshieldprefs/IGFarmShieldIcon.png
+          rsvg-convert -w 58 -h 58 "$RUNNER_TEMP/icon.svg" -o igfarmshieldprefs/IGFarmShieldIcon@2x.png
+          rsvg-convert -w 87 -h 87 "$RUNNER_TEMP/icon.svg" -o igfarmshieldprefs/IGFarmShieldIcon@3x.png
 
       - name: Normalize line endings and build package
         run: |
