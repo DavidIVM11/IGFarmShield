@@ -12,6 +12,7 @@
 #import <arpa/inet.h>
 #import <net/if.h>
 #import <sys/stat.h>
+#import <unistd.h>
 #import <stdlib.h>
 #import <string.h>
 #import <time.h>
@@ -37,13 +38,38 @@ extern char **environ;
 #define REBOOT_GUARD_MAX_CONTAINERS 3
 
 // ============================================================================
-// UTILIDADES VISUALES Y DE SISTEMA
+// UTILIDADES VISUALES Y DE FORMATO
 // ============================================================================
 static NSString *safeJSONString(id val, NSString *fallback) {
     if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0) {
         return (NSString *)val;
     }
     return fallback ?: @"";
+}
+
+static BOOL isUUIDLikeString(NSString *str) {
+    if (![str isKindOfClass:[NSString class]] || str.length != 36) return NO;
+    return ([str characterAtIndex:8] == '-' &&
+            [str characterAtIndex:13] == '-' &&
+            [str characterAtIndex:18] == '-' &&
+            [str characterAtIndex:23] == '-');
+}
+
+static NSString *shortTimezoneCityName(NSString *tz) {
+    if (![tz isKindOfClass:[NSString class]] || tz.length == 0) return @"New York";
+    NSArray<NSString *> *parts = [tz componentsSeparatedByString:@"/"];
+    NSString *last = parts.lastObject ?: tz;
+    return [last stringByReplacingOccurrencesOfString:@"_" withString:@" "];
+}
+
+static NSString *formatBytesReadable(unsigned long long bytes) {
+    if (bytes < 1024ULL) {
+        return [NSString stringWithFormat:@"%llu B", bytes];
+    }
+    if (bytes < (1024ULL * 1024ULL)) {
+        return [NSString stringWithFormat:@"%.1f KB", (double)bytes / 1024.0];
+    }
+    return [NSString stringWithFormat:@"%.2f MB", (double)bytes / (1024.0 * 1024.0)];
 }
 
 static UIImage *renderGhostLogoIcon(CGSize size, UIColor *bgColor) {
@@ -153,25 +179,18 @@ static NSString *formatDurationShort(long long diffSec) {
     long long days = diffSec / 86400LL;
     long long hours = (diffSec % 86400LL) / 3600LL;
     long long mins = (diffSec % 3600LL) / 60LL;
-    if (days > 0) {
-        return [NSString stringWithFormat:@"%lldd %lldh %lldm", days, hours, mins];
-    }
-    if (hours > 0) {
-        return [NSString stringWithFormat:@"%lldh %lldm", hours, mins];
-    }
+    if (days > 0) return [NSString stringWithFormat:@"%lldd %lldh", days, hours];
+    if (hours > 0) return [NSString stringWithFormat:@"%lldh %lldm", hours, mins];
     return [NSString stringWithFormat:@"%lldm", mins];
 }
 
 static NSString *formatPhysicalUptimeSummary(void) {
     long long realBoot = readRealKernelBootSecPrefs();
     time_t nowEpoch = time(NULL);
-    if (realBoot <= 0 || realBoot >= (long long)nowEpoch) {
-        return @"Desconocido";
-    }
+    if (realBoot <= 0 || realBoot >= (long long)nowEpoch) return @"N/A";
     return formatDurationShort((long long)nowEpoch - realBoot);
 }
 
-// Ancla siempre el arranque simulado POR DETRAS del arranque fisico real del iPhone
 static void assignSpoofedBootTimeToProfile(NSMutableDictionary *prof, BOOL recentReboot) {
     if (!prof) return;
     NSString *bootUUID = prof[@"bootSessionUUID"] ?: [[NSUUID UUID] UUIDString];
@@ -200,17 +219,8 @@ static NSString *formatBootUptimeSummary(NSDictionary *prof) {
     if (!prof) return @"N/A";
     long long bootSec = [prof[@"spoofedBootEpoch"] longLongValue];
     time_t nowEpoch = time(NULL);
-    if (bootSec <= 0 || bootSec >= (long long)nowEpoch) {
-        return @"Se sincroniza al abrir la app";
-    }
-    long long diff = (long long)nowEpoch - bootSec;
-
-    NSDate *bootDate = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)bootSec];
-    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
-    fmt.dateFormat = @"yyyy-MM-dd HH:mm";
-    NSString *dateStr = [fmt stringFromDate:bootDate];
-
-    return [NSString stringWithFormat:@"%@ (%@)", formatDurationShort(diff), dateStr];
+    if (bootSec <= 0 || bootSec >= (long long)nowEpoch) return @"Listo";
+    return formatDurationShort((long long)nowEpoch - bootSec);
 }
 
 static NSMutableArray<NSDictionary *> *prunedRebootGuardEvents24h(NSDictionary *stateDict) {
@@ -263,7 +273,7 @@ static NSDictionary *evaluateRebootGuard24h(NSDictionary *stateDict, NSString *t
         } else {
             otherDistinct++;
         }
-        NSString *name = [ev[@"name"] isKindOfClass:[NSString class]] ? ev[@"name"] : u;
+        NSString *name = [ev[@"name"] isKindOfClass:[NSString class]] ? ev[@"name"] : @"Cuenta";
         NSString *app = [ev[@"bundleID"] isEqualToString:BUNDLE_ID_INSTAGRAM] ? @"IG" : @"Reddit";
         long long ago = MAX(0LL, nowEpoch - [ev[@"ts"] longLongValue]);
         [summaryLines addObject:[NSString stringWithFormat:@"• %@ (%@) — hace %@", name, app, formatDurationShort(ago)]];
@@ -284,14 +294,12 @@ static void recordRebootGuardEvent(NSMutableDictionary *stateDict, NSString *uui
     NSMutableArray<NSDictionary *> *events = prunedRebootGuardEvents24h(stateDict);
     NSDictionary *entry = @{
         @"uuid": uuid,
-        @"name": (name.length > 0 ? name : uuid),
+        @"name": (name.length > 0 ? name : @"Cuenta"),
         @"bundleID": (bundleID.length > 0 ? bundleID : BUNDLE_ID_INSTAGRAM),
         @"ts": @((long long)time(NULL))
     };
     [events insertObject:entry atIndex:0];
-    while (events.count > 40) {
-        [events removeLastObject];
-    }
+    while (events.count > 40) [events removeLastObject];
     stateDict[@"rebootGuardLog"] = events;
 }
 
@@ -315,7 +323,7 @@ static NSString *localeForCountryCode(NSString *ccRaw) {
     return map[cc] ?: @"en_US";
 }
 
-// Cierre limpio de procesos sin dejar procesos zombie
+// Cierre limpio solo al cambiar opciones de una cuenta (nunca al limpiar basura)
 static void killProcessesListAsync(NSArray<NSString *> *procNames, void (^completion)(void)) {
     NSArray<NSString *> *namesCopy = [procNames copy];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -418,7 +426,6 @@ static void writeContainerLocalPlistSafely(NSDictionary *prof) {
     chmod([localPlist fileSystemRepresentation], 0644);
 }
 
-// Replica exactamente el perfil de Instagram al contenedor espejo de Edits con el mismo nombre
 static void syncMirroredEditsPlistForIGProfile(NSDictionary *igProf, NSDictionary *editsByName) {
     if (![igProf isKindOfClass:[NSDictionary class]] || ![editsByName isKindOfClass:[NSDictionary class]]) return;
     NSString *igName = [igProf[@"containerName"] isKindOfClass:[NSString class]] ? igProf[@"containerName"] : @"";
@@ -459,7 +466,110 @@ static void writeGlobalStateSafely(NSDictionary *stateDict) {
 }
 
 // ============================================================================
-// MOTOR DE AUDITORIA LOCAL (100% EN DISPOSITIVO, SIN VPS)
+// LIMPIEZA SEGURA DE BASURA DE TWEAKS (USUARIO MOBILE, SIN CERRAR APPS)
+// ============================================================================
+static BOOL isDeletableCrashLogFilename(NSString *name) {
+    if (![name isKindOfClass:[NSString class]] || name.length == 0) return NO;
+    NSString *low = [name lowercaseString];
+    return ([low hasSuffix:@".ips"] ||
+            [low hasSuffix:@".ips.synced"] ||
+            [low hasSuffix:@".crash"] ||
+            [low hasSuffix:@".diag"] ||
+            [low hasSuffix:@".synced"] ||
+            [low hasSuffix:@".panic"] ||
+            [low hasSuffix:@".log"]);
+}
+
+static NSDictionary *runSafeTweakJunkCleanup(NSMutableDictionary *stateDict, NSSet<NSString *> *activeUUIDs) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    uid_t myUID = getuid();
+    time_t nowEpoch = time(NULL);
+
+    NSUInteger crashLogsRemoved = 0;
+    NSUInteger tmpFilesRemoved = 0;
+    NSUInteger orphansRemoved = 0;
+    unsigned long long bytesFreed = 0;
+
+    NSArray<NSString *> *crashDirs = @[
+        @"/var/mobile/Library/Logs/CrashReporter",
+        @"/var/jb/var/mobile/Library/Logs"
+    ];
+    for (NSString *dir in crashDirs) {
+        if (![fm fileExistsAtPath:dir]) continue;
+        NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:dir];
+        NSString *relPath = nil;
+        while ((relPath = [en nextObject]) != nil) {
+            NSString *fullPath = [dir stringByAppendingPathComponent:relPath];
+            struct stat st;
+            if (lstat([fullPath fileSystemRepresentation], &st) != 0) continue;
+            if (!S_ISREG(st.st_mode)) continue;
+            if (!isDeletableCrashLogFilename([fullPath lastPathComponent])) continue;
+
+            unsigned long long fSize = (st.st_size > 0) ? (unsigned long long)st.st_size : 0ULL;
+            if ([fm removeItemAtPath:fullPath error:nil]) {
+                crashLogsRemoved++;
+                bytesFreed += fSize;
+            }
+        }
+    }
+
+    NSArray<NSString *> *tmpDirs = @[@"/var/jb/tmp", @"/tmp"];
+    for (NSString *dir in tmpDirs) {
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+        for (NSString *entry in entries) {
+            if ([entry hasPrefix:@"."]) continue;
+            NSString *fullPath = [dir stringByAppendingPathComponent:entry];
+            struct stat st;
+            if (lstat([fullPath fileSystemRepresentation], &st) != 0) continue;
+            if (!S_ISREG(st.st_mode)) continue;
+            if (st.st_uid != myUID) continue;
+            if ((nowEpoch - st.st_mtime) < 600) continue;
+
+            unsigned long long fSize = (st.st_size > 0) ? (unsigned long long)st.st_size : 0ULL;
+            if ([fm removeItemAtPath:fullPath error:nil]) {
+                tmpFilesRemoved++;
+                bytesFreed += fSize;
+            }
+        }
+    }
+
+    if ([stateDict isKindOfClass:[NSMutableDictionary class]]) {
+        NSMutableDictionary *byUUID = [stateDict[@"containersByUUID"] isKindOfClass:[NSDictionary class]]
+            ? [stateDict[@"containersByUUID"] mutableCopy]
+            : [NSMutableDictionary dictionary];
+
+        if (activeUUIDs.count > 0) {
+            NSMutableArray<NSString *> *keysToRemove = [NSMutableArray array];
+            for (NSString *k in byUUID) {
+                if (![activeUUIDs containsObject:k]) {
+                    NSDictionary *p = byUUID[k];
+                    NSString *pPath = [p isKindOfClass:[NSDictionary class]] ? p[@"path"] : nil;
+                    BOOL dirMissing = (![pPath isKindOfClass:[NSString class]] || pPath.length == 0 || ![fm fileExistsAtPath:pPath]);
+                    if (dirMissing) [keysToRemove addObject:k];
+                }
+            }
+            for (NSString *k in keysToRemove) {
+                [byUUID removeObjectForKey:k];
+                orphansRemoved++;
+            }
+            stateDict[@"containersByUUID"] = byUUID;
+        }
+
+        stateDict[@"rebootGuardLog"] = prunedRebootGuardEvents24h(stateDict);
+        writeGlobalStateSafely(stateDict);
+    }
+
+    return @{
+        @"crashLogsRemoved": @(crashLogsRemoved),
+        @"tmpFilesRemoved": @(tmpFilesRemoved),
+        @"orphansRemoved": @(orphansRemoved),
+        @"totalFilesRemoved": @(crashLogsRemoved + tmpFilesRemoved),
+        @"bytesFreed": @(bytesFreed)
+    };
+}
+
+// ============================================================================
+// AUDITORIA LOCAL DE IP (SIN VPS)
 // ============================================================================
 static NSString *subnet24FromIPv4(NSString *ip) {
     if (![ip isKindOfClass:[NSString class]]) return nil;
@@ -503,20 +613,16 @@ static NSDictionary *runLocalIPAudit(NSDictionary *stateDict,
         if ([otherKey isEqualToString:currentUUID]) continue;
         NSDictionary *other = byUUID[otherKey];
         if (![other isKindOfClass:[NSDictionary class]]) continue;
-        NSString *otherName = other[@"containerName"] ?: otherKey;
+        NSString *otherName = other[@"containerName"] ?: @"Cuenta";
         NSString *otherBundle = [other[@"bundleID"] isEqualToString:BUNDLE_ID_INSTAGRAM] ? @"IG" : @"Reddit";
         NSString *tag = [NSString stringWithFormat:@"%@ (%@)", otherName, otherBundle];
 
         NSMutableArray<NSString *> *otherIPs = [NSMutableArray array];
         NSString *lastIP = other[@"lastSyncedIP"];
-        if ([lastIP isKindOfClass:[NSString class]] && [lastIP containsString:@"."]) {
-            [otherIPs addObject:lastIP];
-        }
+        if ([lastIP isKindOfClass:[NSString class]] && [lastIP containsString:@"."]) [otherIPs addObject:lastIP];
         NSArray *hist = [other[@"ipHistory"] isKindOfClass:[NSArray class]] ? other[@"ipHistory"] : @[];
         for (NSDictionary *h in hist) {
-            if ([h isKindOfClass:[NSDictionary class]] && [h[@"ip"] isKindOfClass:[NSString class]]) {
-                [otherIPs addObject:h[@"ip"]];
-            }
+            if ([h isKindOfClass:[NSDictionary class]] && [h[@"ip"] isKindOfClass:[NSString class]]) [otherIPs addObject:h[@"ip"]];
         }
 
         for (NSString *oIP in otherIPs) {
@@ -530,33 +636,27 @@ static NSDictionary *runLocalIPAudit(NSDictionary *stateDict,
 
     if (exactMatches.count > 0) {
         score -= 55;
-        NSString *joined = [[exactMatches allObjects] componentsJoinedByString:@", "];
-        [warnings addObject:[NSString stringWithFormat:@"IP EXACTA REPETIDA con: %@", joined]];
+        [warnings addObject:[NSString stringWithFormat:@"IP repetida con: %@", [[exactMatches allObjects] componentsJoinedByString:@", "]]];
     } else if (subnetMatches.count > 0) {
         score -= 20;
-        NSString *joined = [[subnetMatches allObjects] componentsJoinedByString:@", "];
-        [warnings addObject:[NSString stringWithFormat:@"Misma subred %@.x usada en: %@", newSub, joined]];
+        [warnings addObject:[NSString stringWithFormat:@"Misma subred %@.x en: %@", newSub, [[subnetMatches allObjects] componentsJoinedByString:@", "]]];
     }
 
     if (isSuspiciousDatacenterISP(newISP)) {
         score -= 35;
-        [warnings addObject:[NSString stringWithFormat:@"ISP parece Datacenter/Hosting: %@", newISP]];
+        [warnings addObject:[NSString stringWithFormat:@"ISP de Datacenter: %@", newISP]];
     }
 
     NSString *prevCC = [currentProf[@"anchoredCountry"] isKindOfClass:[NSString class]] ? currentProf[@"anchoredCountry"] : @"";
     if ([currentProf[@"locationAnchored"] boolValue] && prevCC.length > 0 && ![prevCC isEqualToString:newCC]) {
         score -= 25;
-        [warnings addObject:[NSString stringWithFormat:@"Cambio de país detectado (%@ -> %@)", prevCC, newCC]];
+        [warnings addObject:[NSString stringWithFormat:@"Cambio de país (%@ → %@)", prevCC, newCC]];
     }
 
     if (score < 0) score = 0;
-    NSString *status = (score >= 80) ? @"LIMPIA" : ((score >= 50) ? @"ADVERTENCIA" : @"RIESGO");
+    NSString *status = (score >= 80) ? @"LIMPIA" : ((score >= 50) ? @"ALERTA" : @"RIESGO");
 
-    return @{
-        @"score": @(score),
-        @"status": status,
-        @"warnings": warnings
-    };
+    return @{@"score": @(score), @"status": status, @"warnings": warnings};
 }
 
 static void appendLocalIPHistory(NSMutableDictionary *prof, NSDictionary *parsedGeo, NSDictionary *auditResult) {
@@ -587,9 +687,7 @@ static void appendLocalIPHistory(NSMutableDictionary *prof, NSDictionary *parsed
         [hist insertObject:entry atIndex:0];
     }
 
-    while (hist.count > MAX_IP_HISTORY_ITEMS) {
-        [hist removeLastObject];
-    }
+    while (hist.count > MAX_IP_HISTORY_ITEMS) [hist removeLastObject];
     prof[@"ipHistory"] = hist;
 }
 
@@ -603,7 +701,7 @@ static NSArray<NSString *> *scanAllContainerIPCollisions(NSDictionary *stateDict
         NSString *ip = p[@"lastSyncedIP"];
         if (![ip isKindOfClass:[NSString class]] || ![ip containsString:@"."]) continue;
         NSString *label = [NSString stringWithFormat:@"%@ (%@)",
-                           p[@"containerName"] ?: k,
+                           p[@"containerName"] ?: @"Cuenta",
                            [p[@"bundleID"] isEqualToString:BUNDLE_ID_INSTAGRAM] ? @"IG" : @"Reddit"];
         if (!byExactIP[ip]) byExactIP[ip] = [NSMutableArray array];
         [byExactIP[ip] addObject:label];
@@ -619,7 +717,7 @@ static NSArray<NSString *> *scanAllContainerIPCollisions(NSDictionary *stateDict
 }
 
 // ============================================================================
-// DETECCION DE CONTENEDORES DE CRANE (IG, EDITS Y REDDIT)
+// DETECCION Y TRADUCCION DE NOMBRES DE CRANE (SIN EXPONER UUIDS)
 // ============================================================================
 static void parseCraneAppSubtree(id node, NSMutableDictionary *outContainers) {
     if (!node || !outContainers) return;
@@ -739,16 +837,17 @@ static NSString *findCraneNameByID(id node, NSString *targetID) {
             NSString *kStr = [k description];
             id val = dict[k];
             if ([kStr caseInsensitiveCompare:targetID] == NSOrderedSame) {
-                if ([val isKindOfClass:[NSString class]] && [val length] > 0) return val;
+                if ([val isKindOfClass:[NSString class]] && [val length] > 0 && !isUUIDLikeString(val)) return val;
                 if ([val isKindOfClass:[NSDictionary class]]) {
                     for (NSString *nk in @[@"name", @"displayName", @"label", @"title", @"containerName"]) {
-                        if ([val[nk] isKindOfClass:[NSString class]] && [val[nk] length] > 0) return val[nk];
+                        if ([val[nk] isKindOfClass:[NSString class]] && [val[nk] length] > 0 && !isUUIDLikeString(val[nk])) return val[nk];
                     }
                 }
             }
             if ([val isKindOfClass:[NSString class]] && [val caseInsensitiveCompare:targetID] == NSOrderedSame) {
                 for (NSString *nk in @[@"name", @"displayName", @"label", @"title", @"containerName"]) {
-                    if ([dict[nk] isKindOfClass:[NSString class]] && [dict[nk] length] > 0 && ![dict[nk] isEqualToString:targetID]) {
+                    if ([dict[nk] isKindOfClass:[NSString class]] && [dict[nk] length] > 0 &&
+                        ![dict[nk] isEqualToString:targetID] && !isUUIDLikeString(dict[nk])) {
                         return dict[nk];
                     }
                 }
@@ -767,27 +866,43 @@ static NSString *findCraneNameByID(id node, NSString *targetID) {
     return nil;
 }
 
-static NSString *resolveReadableNameForCraneActiveID(NSString *activeID, NSArray *containersList, NSDictionary *craneMap) {
+static NSString *resolveReadableNameForCraneActiveID(NSString *activeID,
+                                                     NSArray *containersList,
+                                                     NSDictionary *craneMap,
+                                                     NSArray *craneSources) {
     if (![activeID isKindOfClass:[NSString class]] || activeID.length == 0) return @"";
     if ([activeID caseInsensitiveCompare:@"default"] == NSOrderedSame) return @"Default";
 
+    // 1. Buscar coincidencia exacta por UUID, CraneID, MCMMetadataUUID o nombre
     for (NSDictionary *p in containersList) {
         if (![p isKindOfClass:[NSDictionary class]]) continue;
         NSString *u = p[@"containerUUID"] ?: (p[@"uuid"] ?: @"");
         NSString *cid = p[@"craneIdentifier"] ?: (p[@"craneID"] ?: @"");
+        NSString *mcm = p[@"mcmUUID"] ?: @"";
         NSString *name = p[@"containerName"] ?: (p[@"name"] ?: @"");
         if ([activeID caseInsensitiveCompare:u] == NSOrderedSame ||
             [activeID caseInsensitiveCompare:cid] == NSOrderedSame ||
+            (mcm.length > 0 && [activeID caseInsensitiveCompare:mcm] == NSOrderedSame) ||
             [activeID caseInsensitiveCompare:name] == NSOrderedSame) {
-            return name.length > 0 ? name : activeID;
+            if (name.length > 0 && !isUUIDLikeString(name)) return name;
         }
     }
 
+    // 2. Buscar en el mapa del bundle
     NSDictionary *entry = [craneMap isKindOfClass:[NSDictionary class]] ? craneMap[[activeID lowercaseString]] : nil;
-    if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"name"] isKindOfClass:[NSString class]] && [entry[@"name"] length] > 0) {
+    if ([entry isKindOfClass:[NSDictionary class]] && [entry[@"name"] isKindOfClass:[NSString class]] &&
+        [entry[@"name"] length] > 0 && !isUUIDLikeString(entry[@"name"])) {
         return entry[@"name"];
     }
-    return activeID;
+
+    // 3. Buscar en todas las fuentes plist globales de Crane
+    for (NSDictionary *src in craneSources) {
+        NSString *found = findCraneNameByID(src, activeID);
+        if (found.length > 0 && !isUUIDLikeString(found)) return found;
+    }
+
+    // Nunca devolver un UUID crudo al usuario
+    return isUUIDLikeString(activeID) ? @"" : activeID;
 }
 
 static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
@@ -795,6 +910,7 @@ static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
                                                 NSString *bundleID,
                                                 NSString *uuid,
                                                 NSString *craneID,
+                                                NSString *mcmUUID,
                                                 NSString *dName,
                                                 NSString *path) {
     if (!bundleID) bundleID = BUNDLE_ID_INSTAGRAM;
@@ -825,9 +941,7 @@ static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
                 (dName.length > 0 && ![dName isEqualToString:@"Default"] && [candName caseInsensitiveCompare:dName] == NSOrderedSame)) {
                 profile = [cand mutableCopy];
                 if (!preservedPath && candPath.length > 0) preservedPath = candPath;
-                if (![existingKey isEqualToString:uuid]) {
-                    [byUUID removeObjectForKey:existingKey];
-                }
+                if (![existingKey isEqualToString:uuid]) [byUUID removeObjectForKey:existingKey];
                 break;
             }
         }
@@ -858,13 +972,13 @@ static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
     if (isNew) {
         uint64_t seed = randomSeedPrefs64(uuid);
         NSString *newBootUUID = [[NSUUID UUID] UUIDString];
-        // Fail-Closed: los contenedores nuevos arrancan en pausa hasta auditar y encender
         BOOL wasEnabled = (profile && profile[@"enabled"] != nil) ? [profile[@"enabled"] boolValue] : NO;
 
         profile = [@{
             @"schemaVersion": @(CURRENT_SCHEMA_VERSION),
             @"containerUUID": uuid,
             @"craneIdentifier": craneID,
+            @"mcmUUID": mcmUUID ?: @"",
             @"containerName": cleanName,
             @"bundleID": bundleID,
             @"path": preservedPath ?: @"",
@@ -895,13 +1009,13 @@ static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
         profile[@"schemaVersion"] = @(CURRENT_SCHEMA_VERSION);
         profile[@"containerUUID"] = uuid;
         profile[@"craneIdentifier"] = craneID;
+        if (mcmUUID.length > 0) profile[@"mcmUUID"] = mcmUUID;
         profile[@"containerName"] = cleanName;
         profile[@"bundleID"] = bundleID;
         if (preservedPath.length > 0) profile[@"path"] = preservedPath;
         if (![profile[@"ipHistory"] isKindOfClass:[NSArray class]]) profile[@"ipHistory"] = @[];
     }
 
-    // Validar que el boottime respete siempre el Piso Fisico Real del iPhone
     long long savedBootSec = [profile[@"spoofedBootEpoch"] longLongValue];
     NSString *savedBootRef = profile[@"lastBootUUIDForTime"] ?: @"";
     time_t nowEpoch = time(NULL);
@@ -936,7 +1050,7 @@ static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
 }
 
 // ============================================================================
-// CONSULTA HTTPS DE IP PARA AUDITORIA LOCAL (SOLO HTTPS)
+// CONSULTA HTTPS DE IP PARA AUDITORIA LOCAL
 // ============================================================================
 static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, void (^completion)(NSDictionary *parsed, NSError *error)) {
     if (index >= urls.count) {
@@ -1020,7 +1134,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 }
 
 // ============================================================================
-// DECLARACION DE CONTROLADORES
+// DECLARACION DE CONTROLADORES (INTERFAZ COMPACTA EN ESPAÑOL)
 // ============================================================================
 @interface IGFarmRootListController : UIViewController <UITableViewDelegate, UITableViewDataSource>
 @property (nonatomic, weak) id rootController;
@@ -1039,15 +1153,21 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 @property (nonatomic, strong) NSString *tunnelInterfaceName;
 @property (nonatomic, strong) NSString *tunnelLocalIP;
 @property (nonatomic, assign) BOOL isScanning;
+@property (nonatomic, assign) BOOL isCleaning;
+@property (nonatomic, strong) NSString *lastCleanupSummary;
 - (void)refreshAllAsyncWithCompletion:(void (^)(void))completion;
 - (void)syncAllContainerLocalPlists;
 - (BOOL)hasMirroredEditsForContainerName:(NSString *)cName;
+- (NSUInteger)mirroredEditsPairedCount;
+- (NSArray<NSString *> *)unpairedEditsNames;
 - (NSMutableDictionary *)profileForUUID:(NSString *)uuid;
 - (void)saveProfile:(NSMutableDictionary *)profile forUUID:(NSString *)uuid killBundle:(NSString *)bundleID;
 - (void)setContainer:(NSString *)targetUUID enabled:(BOOL)enabled inBundle:(NSString *)bundleID;
 - (NSDictionary *)rebootGuardStatusForUUID:(NSString *)uuid;
 - (void)recordSimulatedRebootForProfile:(NSDictionary *)profile;
 - (void)clearRebootGuardLog;
+- (void)setShowDebugBadgeEnabled:(BOOL)enabled;
+- (void)presentRebootGuardReportFrom:(UIViewController *)vc;
 @end
 
 @interface IGFarmAppContainersController : UIViewController <UITableViewDelegate, UITableViewDataSource>
@@ -1067,11 +1187,35 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 @property (nonatomic, strong) UITableView *tableView;
 @end
 
+@interface IGFarmDiagnosticsController : UIViewController <UITableViewDelegate, UITableViewDataSource>
+@property (nonatomic, weak) IGFarmRootListController *parentRoot;
+@property (nonatomic, strong) UITableView *tableView;
+@end
+
 // ===================== FIN PARTE 1 DE 2 =====================
 // ===================== INICIO PARTE 2 DE 2 =====================
 
+static UILabel *makeStatusPill(NSString *text, UIColor *tintColor) {
+    UILabel *lbl = [[UILabel alloc] init];
+    lbl.text = text;
+    lbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    lbl.textAlignment = NSTextAlignmentCenter;
+    lbl.textColor = tintColor;
+    lbl.backgroundColor = [tintColor colorWithAlphaComponent:0.13];
+    lbl.layer.cornerRadius = 8.0;
+    lbl.clipsToBounds = YES;
+    lbl.adjustsFontSizeToFitWidth = YES;
+    lbl.minimumScaleFactor = 0.78;
+    return lbl;
+}
+
+static BOOL isAuditWarningStatus(NSString *st) {
+    if (![st isKindOfClass:[NSString class]]) return NO;
+    return ([st isEqualToString:@"ALERTA"] || [st isEqualToString:@"ADVERTENCIA"]);
+}
+
 // ============================================================================
-// 1. CONTROLADOR PRINCIPAL (RAIZ EN AJUSTES)
+// 1. PANTALLA PRINCIPAL (DASHBOARD COMPACTO EN ESPAÑOL)
 // ============================================================================
 @implementation IGFarmRootListController
 
@@ -1126,12 +1270,13 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     self.craneEditsDesync = NO;
     self.tunnelInterfaceName = @"Inactivo";
     self.tunnelLocalIP = @"";
+    self.isCleaning = NO;
+    self.lastCleanupSummary = nil;
 
     self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
     self.tableView.delegate = self;
     self.tableView.dataSource = self;
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 60.0;
+    self.tableView.rowHeight = 46.0;
     self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
     UIRefreshControl *rc = [[UIRefreshControl alloc] init];
@@ -1169,6 +1314,26 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     return paired;
 }
 
+- (NSArray<NSString *> *)unpairedEditsNames {
+    NSMutableSet<NSString *> *igNamesLower = [NSMutableSet set];
+    for (NSDictionary *ig in self.igContainersList) {
+        NSString *n = ig[@"containerName"] ?: @"";
+        if (n.length > 0) [igNamesLower addObject:[n lowercaseString]];
+    }
+    NSMutableArray<NSString *> *unpaired = [NSMutableArray array];
+    for (NSString *k in self.editsContainersByName) {
+        if (![igNamesLower containsObject:k]) {
+            NSDictionary *meta = self.editsContainersByName[k];
+            NSString *name = [meta[@"name"] isKindOfClass:[NSString class]] ? meta[@"name"] : k;
+            if (name.length > 0 && !isUUIDLikeString(name)) {
+                [unpaired addObject:name];
+            }
+        }
+    }
+    [unpaired sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+    return unpaired;
+}
+
 - (NSUInteger)totalActiveContainersCount {
     BOOL masterOn = [self.state[@"masterEnabled"] boolValue];
     if (!masterOn) return 0;
@@ -1193,7 +1358,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 - (void)recordSimulatedRebootForProfile:(NSDictionary *)profile {
     if (![profile isKindOfClass:[NSDictionary class]]) return;
     NSString *uuid = [profile[@"containerUUID"] isKindOfClass:[NSString class]] ? profile[@"containerUUID"] : @"";
-    NSString *name = [profile[@"containerName"] isKindOfClass:[NSString class]] ? profile[@"containerName"] : uuid;
+    NSString *name = [profile[@"containerName"] isKindOfClass:[NSString class]] ? profile[@"containerName"] : @"Cuenta";
     NSString *bID = [profile[@"bundleID"] isKindOfClass:[NSString class]] ? profile[@"bundleID"] : BUNDLE_ID_INSTAGRAM;
     recordRebootGuardEvent(self.state, uuid, name, bID);
     writeGlobalStateSafely(self.state);
@@ -1205,12 +1370,20 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     [self.tableView reloadData];
 }
 
+- (void)setShowDebugBadgeEnabled:(BOOL)enabled {
+    self.state[@"showDebugBadge"] = @(enabled);
+    [self syncAllContainerLocalPlists];
+    killAllManagedAppsAsync(nil);
+    [self.tableView reloadData];
+}
+
 - (UIView *)buildHeaderBannerView {
     CGFloat width = self.tableView.bounds.size.width > 0 ? self.tableView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 108)];
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 118)];
     header.backgroundColor = [UIColor clearColor];
 
-    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16, 12, width - 32, 86)];
+    CGFloat cardW = width - 32.0;
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16, 10, cardW, 100)];
     card.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
     card.layer.cornerRadius = 14.0;
@@ -1219,6 +1392,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     BOOL masterOn = [self.state[@"masterEnabled"] boolValue];
     NSUInteger activeCount = [self totalActiveContainersCount];
     BOOL shielded = (masterOn && activeCount > 0);
+    NSUInteger pairedEdits = [self mirroredEditsPairedCount];
 
     UIColor *logoColor = self.craneEditsDesync
         ? [UIColor systemRedColor]
@@ -1226,47 +1400,71 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             ? [UIColor systemOrangeColor]
             : (shielded ? [UIColor colorWithRed:0.10 green:0.15 blue:0.34 alpha:1.0] : [UIColor systemGrayColor]));
 
-    UIImageView *ghostView = [[UIImageView alloc] initWithFrame:CGRectMake(16, 18, 50, 50)];
-    ghostView.image = renderGhostLogoIcon(CGSizeMake(50, 50), logoColor);
-    ghostView.layer.cornerRadius = 12.0;
+    UIImageView *ghostView = [[UIImageView alloc] initWithFrame:CGRectMake(14, 13, 40, 40)];
+    ghostView.image = renderGhostLogoIcon(CGSizeMake(40, 40), logoColor);
+    ghostView.layer.cornerRadius = 10.0;
     ghostView.clipsToBounds = YES;
     [card addSubview:ghostView];
 
-    UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(78, 15, card.bounds.size.width - 92, 22)];
+    UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(64, 13, cardW - 134, 21)];
     titleLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    titleLbl.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBold];
+    titleLbl.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
     titleLbl.text = @"IGFarmShield";
     [card addSubview:titleLbl];
 
-    UILabel *subLbl = [[UILabel alloc] initWithFrame:CGRectMake(78, 37, card.bounds.size.width - 92, 16)];
+    UILabel *verPill = [[UILabel alloc] initWithFrame:CGRectMake(cardW - 62, 14, 48, 20)];
+    verPill.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    verPill.text = @"v2.5.2";
+    verPill.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    verPill.textAlignment = NSTextAlignmentCenter;
+    verPill.textColor = [UIColor secondaryLabelColor];
+    verPill.backgroundColor = [[UIColor tertiaryLabelColor] colorWithAlphaComponent:0.16];
+    verPill.layer.cornerRadius = 6.0;
+    verPill.clipsToBounds = YES;
+    [card addSubview:verPill];
+
+    UILabel *subLbl = [[UILabel alloc] initWithFrame:CGRectMake(64, 35, cardW - 78, 16)];
     subLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     subLbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightRegular];
     subLbl.textColor = [UIColor secondaryLabelColor];
-    subLbl.text = @"v2.5.1 • Blindaje Pasivo + Piso Físico";
+    subLbl.text = self.isScanning ? @"Actualizando Crane..." : @"Blindaje pasivo · Crane";
     [card addSubview:subLbl];
 
-    UILabel *pill = [[UILabel alloc] initWithFrame:CGRectMake(78, 57, card.bounds.size.width - 92, 18)];
-    pill.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    pill.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
-    if (self.isScanning) {
-        pill.textColor = [UIColor secondaryLabelColor];
-        pill.text = @"Sincronizando contenedores con Crane...";
-    } else if (self.craneEditsDesync) {
-        pill.textColor = [UIColor systemRedColor];
-        pill.text = [NSString stringWithFormat:@"▲ Desincronía Crane: IG (%@) ≠ Edits (%@)", self.igActiveCraneName, self.editsActiveCraneName];
-    } else if (shielded && self.tunnelActive) {
-        pill.textColor = [UIColor systemGreenColor];
-        pill.text = [NSString stringWithFormat:@"● %lu cuenta(s) activas • Túnel %@", (unsigned long)activeCount, [self.tunnelInterfaceName uppercaseString]];
-    } else if (shielded && !self.tunnelActive) {
-        pill.textColor = [UIColor systemOrangeColor];
-        pill.text = [NSString stringWithFormat:@"▲ %lu cuenta(s) activas • Sin túnel Shadowrocket", (unsigned long)activeCount];
-    } else {
-        pill.textColor = [UIColor secondaryLabelColor];
-        pill.text = self.tunnelActive
-            ? [NSString stringWithFormat:@"○ En pausa • Túnel %@ listo", [self.tunnelInterfaceName uppercaseString]]
-            : @"○ En pausa • Sin túnel activo";
+    NSString *shieldTxt = shielded
+        ? [NSString stringWithFormat:@"Escudo · %lu", (unsigned long)activeCount]
+        : @"Escudo · Off";
+    UIColor *shieldCol = shielded ? [UIColor systemGreenColor] : [UIColor systemGrayColor];
+
+    NSString *proxyTxt = self.tunnelActive
+        ? [NSString stringWithFormat:@"Proxy · %@", [self.tunnelInterfaceName uppercaseString]]
+        : @"Proxy · Off";
+    UIColor *proxyCol = self.tunnelActive
+        ? [UIColor systemGreenColor]
+        : (shielded ? [UIColor systemOrangeColor] : [UIColor systemGrayColor]);
+
+    NSString *editsTxt = @"Edits · —";
+    UIColor *editsCol = [UIColor systemGrayColor];
+    if (self.craneEditsDesync) {
+        editsTxt = @"Edits · Cruzado";
+        editsCol = [UIColor systemRedColor];
+    } else if (self.editsContainerCount > 0) {
+        editsTxt = (pairedEdits > 0)
+            ? [NSString stringWithFormat:@"Edits · %lu/%lu", (unsigned long)pairedEdits, (unsigned long)self.editsContainerCount]
+            : @"Edits · Sin par";
+        editsCol = (pairedEdits > 0) ? [UIColor systemPurpleColor] : [UIColor systemOrangeColor];
     }
-    [card addSubview:pill];
+
+    UIStackView *pillsStack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        makeStatusPill(shieldTxt, shieldCol),
+        makeStatusPill(proxyTxt, proxyCol),
+        makeStatusPill(editsTxt, editsCol)
+    ]];
+    pillsStack.frame = CGRectMake(14, 63, cardW - 28, 24);
+    pillsStack.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    pillsStack.axis = UILayoutConstraintAxisHorizontal;
+    pillsStack.distribution = UIStackViewDistributionFillEqually;
+    pillsStack.spacing = 8.0;
+    [card addSubview:pillsStack];
 
     [header addSubview:card];
     return header;
@@ -1413,7 +1611,8 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
                     craneID = savedCID;
                 }
                 NSString *savedName = localSaved[@"containerName"];
-                if (!detectedName && [savedName isKindOfClass:[NSString class]] && savedName.length > 0 && [savedName caseInsensitiveCompare:@"Default"] != NSOrderedSame) {
+                if (!detectedName && [savedName isKindOfClass:[NSString class]] && savedName.length > 0 &&
+                    [savedName caseInsensitiveCompare:@"Default"] != NSOrderedSame && !isUUIDLikeString(savedName)) {
                     detectedName = savedName;
                 }
             }
@@ -1425,11 +1624,11 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             if (!cEntry && detectedName.length > 0) cEntry = craneMap[[detectedName lowercaseString]];
 
             if ([cEntry isKindOfClass:[NSDictionary class]]) {
-                if ([cEntry[@"name"] length] > 0) detectedName = cEntry[@"name"];
+                if ([cEntry[@"name"] length] > 0 && !isUUIDLikeString(cEntry[@"name"])) detectedName = cEntry[@"name"];
                 if ([cEntry[@"id"] length] > 0) craneID = cEntry[@"id"];
             }
 
-            if (!detectedName) {
+            if (!detectedName || isUUIDLikeString(detectedName)) {
                 for (NSDictionary *src in craneSources) {
                     if (craneID.length > 0) detectedName = findCraneNameByID(src, craneID);
                     if (detectedName) break;
@@ -1449,8 +1648,8 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
                     craneID = folderUUID;
                 }
             }
-            if (!detectedName || detectedName.length == 0) {
-                detectedName = ([craneID caseInsensitiveCompare:@"default"] == NSOrderedSame) ? @"Default" : craneID;
+            if (!detectedName || detectedName.length == 0 || isUUIDLikeString(detectedName)) {
+                detectedName = ([craneID caseInsensitiveCompare:@"default"] == NSOrderedSame) ? @"Default" : @"Sin nombre";
             }
 
             if ([seenKeys containsObject:[folderUUID lowercaseString]] || [seenKeys containsObject:[craneID lowercaseString]]) {
@@ -1460,12 +1659,15 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             [seenKeys addObject:[folderUUID lowercaseString]];
             [seenKeys addObject:[craneID lowercaseString]];
             if (mcmUUID.length > 0) [seenKeys addObject:[mcmUUID lowercaseString]];
-            [seenKeys addObject:[detectedName lowercaseString]];
+            if (![detectedName isEqualToString:@"Sin nombre"]) {
+                [seenKeys addObject:[detectedName lowercaseString]];
+            }
 
             if (isEdits) {
                 NSDictionary *eMeta = @{
                     @"uuid": folderUUID,
                     @"craneID": craneID,
+                    @"mcmUUID": mcmUUID ?: @"",
                     @"name": detectedName,
                     @"path": fullPath
                 };
@@ -1473,12 +1675,11 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
                 [editsList addObject:eMeta];
             } else {
                 NSMutableArray *targetList = isIG ? igList : rdList;
-                NSMutableDictionary *prof = buildOrMergeProfile(workingState, workingByUUID, bundleID, folderUUID, craneID, detectedName, fullPath);
+                NSMutableDictionary *prof = buildOrMergeProfile(workingState, workingByUUID, bundleID, folderUUID, craneID, mcmUUID, detectedName, fullPath);
                 [targetList addObject:prof];
             }
         }
 
-        // Contenedores registrados en Crane sin carpeta fisica aun (IG y Reddit)
         for (NSString *bID in @[BUNDLE_ID_INSTAGRAM, BUNDLE_ID_REDDIT]) {
             BOOL isIG = [bID isEqualToString:BUNDLE_ID_INSTAGRAM];
             if (!(isIG ? igHasCrane : rdHasCrane)) continue;
@@ -1491,28 +1692,28 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
                 NSDictionary *cEntry = craneMap[cKey];
                 NSString *cID = [cEntry isKindOfClass:[NSDictionary class]] ? (cEntry[@"id"] ?: cKey) : cKey;
                 NSString *cName = [cEntry isKindOfClass:[NSDictionary class]] ? (cEntry[@"name"] ?: cID) : [cEntry description];
-                if (cName.length == 0) continue;
+                if (cName.length == 0 || isUUIDLikeString(cName)) continue;
                 if ([seenKeys containsObject:[cID lowercaseString]] || [seenKeys containsObject:[cName lowercaseString]]) continue;
 
-                NSMutableDictionary *prof = buildOrMergeProfile(workingState, workingByUUID, bID, cID, cID, cName, @"");
+                NSMutableDictionary *prof = buildOrMergeProfile(workingState, workingByUUID, bID, cID, cID, @"", cName, @"");
                 [seenKeys addObject:[cID lowercaseString]];
                 [seenKeys addObject:[cName lowercaseString]];
                 [targetList addObject:prof];
             }
         }
 
-        // Contenedores registrados en Crane para Edits sin carpeta fisica aun
         if (editsHasCrane) {
             for (NSString *cKey in editsCraneMap) {
                 NSDictionary *cEntry = editsCraneMap[cKey];
                 NSString *cID = [cEntry isKindOfClass:[NSDictionary class]] ? (cEntry[@"id"] ?: cKey) : cKey;
                 NSString *cName = [cEntry isKindOfClass:[NSDictionary class]] ? (cEntry[@"name"] ?: cID) : [cEntry description];
-                if (cName.length == 0) continue;
+                if (cName.length == 0 || isUUIDLikeString(cName)) continue;
                 if ([seenEdits containsObject:[cID lowercaseString]] || [seenEdits containsObject:[cName lowercaseString]]) continue;
 
                 NSDictionary *eMeta = @{
                     @"uuid": cID,
                     @"craneID": cID,
+                    @"mcmUUID": @"",
                     @"name": cName,
                     @"path": @""
                 };
@@ -1533,7 +1734,6 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         [igList sortUsingComparator:sortBlock];
         [rdList sortUsingComparator:sortBlock];
 
-        // Propagar en espejo el perfil de cada contenedor de Instagram hacia su homonimo de Edits
         for (NSDictionary *igProf in igList) {
             syncMirroredEditsPlistForIGProfile(igProf, editsByName);
         }
@@ -1547,8 +1747,8 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         workingState[@"activeInCrane"] = activeMap;
         workingState[@"schemaVersion"] = @(CURRENT_SCHEMA_VERSION);
 
-        NSString *igActiveName = resolveReadableNameForCraneActiveID(igActiveID, igList, igCraneMap);
-        NSString *editsActiveName = resolveReadableNameForCraneActiveID(editsActiveID, editsList, editsCraneMap);
+        NSString *igActiveName = resolveReadableNameForCraneActiveID(igActiveID, igList, igCraneMap, craneSources);
+        NSString *editsActiveName = resolveReadableNameForCraneActiveID(editsActiveID, editsList, editsCraneMap, craneSources);
         BOOL desync = (editsList.count > 0 &&
                        igActiveName.length > 0 &&
                        editsActiveName.length > 0 &&
@@ -1711,10 +1911,12 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         for (NSDictionary *p in list) {
             NSString *u = [p[@"containerUUID"] isKindOfClass:[NSString class]] ? p[@"containerUUID"] : @"";
             NSString *cid = [p[@"craneIdentifier"] isKindOfClass:[NSString class]] ? p[@"craneIdentifier"] : @"";
+            NSString *mcm = [p[@"mcmUUID"] isKindOfClass:[NSString class]] ? p[@"mcmUUID"] : @"";
             NSString *name = [p[@"containerName"] isKindOfClass:[NSString class]] ? p[@"containerName"] : @"";
             if ([p[@"enabled"] boolValue] && preferredID.length > 0 &&
                 ((u.length > 0 && [u caseInsensitiveCompare:preferredID] == NSOrderedSame) ||
                  (cid.length > 0 && [cid caseInsensitiveCompare:preferredID] == NSOrderedSame) ||
+                 (mcm.length > 0 && [mcm caseInsensitiveCompare:preferredID] == NSOrderedSame) ||
                  (name.length > 0 && [name caseInsensitiveCompare:preferredID] == NSOrderedSame))) {
                 chosenUUID = u;
                 break;
@@ -1744,88 +1946,172 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     return kept.count > 0 ? [kept componentsJoinedByString:@"\n• "] : @"Ninguno";
 }
 
+- (void)presentRebootGuardReportFrom:(UIViewController *)vc {
+    UIViewController *host = vc ?: self;
+    NSDictionary *guard = [self rebootGuardStatusForUUID:nil];
+    NSUInteger cnt = [guard[@"distinctCount"] unsignedIntegerValue];
+    NSArray<NSString *> *lines = [guard[@"summaryLines"] isKindOfClass:[NSArray class]] ? guard[@"summaryLines"] : @[];
+
+    NSMutableString *msg = [NSMutableString stringWithFormat:
+        @"Uptime físico: %@\n"
+        @"Rotados hoy: %lu/%d\n\n",
+        formatPhysicalUptimeSummary(), (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS];
+
+    if (lines.count > 0) {
+        [msg appendString:[lines componentsJoinedByString:@"\n"]];
+    } else {
+        [msg appendString:@"Sin reinicios simulados en 24h."];
+    }
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Reinicios (24h)"
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    if (lines.count > 0) {
+        [ac addAction:[UIAlertAction actionWithTitle:@"Reiniciar contador" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+            [self clearRebootGuardLog];
+            if ([host isKindOfClass:[IGFarmDiagnosticsController class]]) {
+                [((IGFarmDiagnosticsController *)host).tableView reloadData];
+            }
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cerrar" style:UIAlertActionStyleCancel handler:nil]];
+    [host presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)executeSafeJunkCleanupAsync {
+    if (self.isCleaning) return;
+    self.isCleaning = YES;
+    [self.tableView reloadData];
+
+    NSUInteger clipItems = [UIPasteboard generalPasteboard].items.count;
+    [UIPasteboard generalPasteboard].items = @[];
+
+    NSMutableSet<NSString *> *activeUUIDs = [NSMutableSet set];
+    for (NSDictionary *p in self.igContainersList) {
+        if ([p[@"containerUUID"] isKindOfClass:[NSString class]]) [activeUUIDs addObject:p[@"containerUUID"]];
+    }
+    for (NSDictionary *p in self.redditContainersList) {
+        if ([p[@"containerUUID"] isKindOfClass:[NSString class]]) [activeUUIDs addObject:p[@"containerUUID"]];
+    }
+
+    NSMutableDictionary *workingState = [[NSMutableDictionary alloc] initWithDictionary:self.state copyItems:NO];
+    if ([self.state[@"containersByUUID"] isKindOfClass:[NSDictionary class]]) {
+        workingState[@"containersByUUID"] = [self.state[@"containersByUUID"] mutableCopy];
+    }
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *res = runSafeTweakJunkCleanup(workingState, activeUUIDs);
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+
+            strongSelf.state = workingState;
+            strongSelf.isCleaning = NO;
+
+            NSUInteger crashes = [res[@"crashLogsRemoved"] unsignedIntegerValue];
+            NSUInteger tmps = [res[@"tmpFilesRemoved"] unsignedIntegerValue];
+            NSUInteger orphans = [res[@"orphansRemoved"] unsignedIntegerValue];
+            NSUInteger totalFiles = [res[@"totalFilesRemoved"] unsignedIntegerValue];
+            unsigned long long freed = [res[@"bytesFreed"] unsignedLongLongValue];
+
+            if (totalFiles > 0) {
+                strongSelf.lastCleanupSummary = [NSString stringWithFormat:@"%lu · %@", (unsigned long)totalFiles, formatBytesReadable(freed)];
+            } else if (orphans > 0 || clipItems > 0) {
+                strongSelf.lastCleanupSummary = @"Limpio";
+            } else {
+                strongSelf.lastCleanupSummary = @"0 residuos";
+            }
+            [strongSelf.tableView reloadData];
+
+            NSString *msg = [NSString stringWithFormat:
+                @"• Crash logs: %lu\n"
+                @"• Temporales: %lu\n"
+                @"• Perfiles viejos: %lu\n"
+                @"• Portapapeles: %lu\n"
+                @"• Liberado: %@\n\n"
+                @"Tus apps y sesiones siguen intactas.",
+                (unsigned long)crashes,
+                (unsigned long)tmps,
+                (unsigned long)orphans,
+                (unsigned long)clipItems,
+                formatBytesReadable(freed)];
+
+            UIAlertController *done = [UIAlertController alertControllerWithTitle:@"Limpieza lista"
+                                                                          message:msg
+                                                                   preferredStyle:UIAlertControllerStyleAlert];
+            [done addAction:[UIAlertAction actionWithTitle:@"Listo" style:UIAlertActionStyleDefault handler:nil]];
+            [strongSelf presentViewController:done animated:YES completion:nil];
+        });
+    });
+}
+
 #pragma mark - UITableViewDataSource
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
+    return 3;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"CONTROL GENERAL";
-    if (section == 1) return @"CONTENEDORES DE CRANE";
-    if (section == 2) return @"AUDITORÍA LOCAL Y SEGURIDAD";
-    return @"HIGIENE RÁPIDA";
+    if (section == 0) return @"CONTROL";
+    if (section == 1) return @"CUENTAS";
+    return @"SISTEMA";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 2) {
-        return @"Los contenedores nuevos arrancan en pausa (Fail-Closed) hasta auditar su proxy y activarlos. El Piso Físico evita contradicciones con CACurrentMediaTime().";
-    }
-    if (section == 3) {
-        return @"Limpia el portapapeles y cierra los procesos antes de cambiar de cuenta o rotar el proxy. No modifica cachés internas ni cierra sesiones.";
-    }
+    if (section == 2) return @"Limpiar basura borra logs de crash y temporales sin cerrar tus apps.";
     return nil;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 3;
+    if (section == 0) return 2;
     if (section == 1) return 2;
-    if (section == 2) return 5;
-    return 1;
+    return 3;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL masterOn = [self.state[@"masterEnabled"] boolValue];
 
     if (indexPath.section == 0) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"RootSwitchCell"];
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"RootSwitch"];
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"RootSwitchCell"];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"RootSwitch"];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            cell.textLabel.numberOfLines = 0;
-            cell.detailTextLabel.numberOfLines = 0;
         }
         UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : [[UISwitch alloc] init];
         [sw removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
         [sw addTarget:self action:@selector(toggleRootSwitch:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
-        cell.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
-        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
+        cell.textLabel.numberOfLines = 1;
 
         if (indexPath.row == 0) {
             cell.imageView.image = settingsBadgeIcon(@"ghost.custom", masterOn ? [UIColor colorWithRed:0.10 green:0.15 blue:0.34 alpha:1.0] : [UIColor systemGrayColor]);
-            cell.textLabel.text = @"Protección General";
-            cell.detailTextLabel.text = masterOn ? @"Activa la coherencia pasiva en los contenedores encendidos." : @"En pausa. Las apps usan los valores nativos del sistema.";
+            cell.textLabel.text = @"Protección general";
             sw.on = masterOn;
             sw.tag = 10;
-        } else if (indexPath.row == 1) {
+        } else {
             BOOL excl = [self.state[@"exclusiveMode"] boolValue];
             cell.imageView.image = settingsBadgeIcon(@"lock.fill", excl ? [UIColor systemIndigoColor] : [UIColor systemGrayColor]);
-            cell.textLabel.text = @"Modo Exclusivo";
-            cell.detailTextLabel.text = excl ? @"Mantiene un solo contenedor activo por aplicación." : @"Permite proteger varios contenedores a la vez.";
+            cell.textLabel.text = @"Una cuenta a la vez";
             sw.on = excl;
             sw.tag = 11;
-        } else {
-            BOOL debugToast = [self.state[@"showDebugBadge"] boolValue];
-            cell.imageView.image = settingsBadgeIcon(@"text.bubble.fill", debugToast ? [UIColor systemTealColor] : [UIColor systemGrayColor]);
-            cell.textLabel.text = @"Toast de Diagnóstico";
-            cell.detailTextLabel.text = debugToast ? @"Muestra un aviso temporal de 2.4s al abrir la app (solo pruebas)." : @"Apagado (recomendado en producción: cero ventanas extra).";
-            sw.on = debugToast;
-            sw.tag = 12;
         }
         return cell;
     }
 
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"RootNavCell"];
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"RootValue1"];
     if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"RootNavCell"];
-        cell.textLabel.numberOfLines = 0;
-        cell.detailTextLabel.numberOfLines = 0;
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"RootValue1"];
     }
     cell.accessoryView = nil;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
     cell.textLabel.textColor = [UIColor labelColor];
-    cell.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
+    cell.textLabel.numberOfLines = 1;
+    cell.detailTextLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightRegular];
+    cell.detailTextLabel.numberOfLines = 1;
 
     if (indexPath.section == 1) {
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -1835,102 +2121,66 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 
         cell.imageView.image = settingsBadgeIcon(isIG ? @"camera.fill" : @"bubble.left.and.bubble.right.fill",
                                                  isIG ? [UIColor systemPinkColor] : [UIColor systemOrangeColor]);
-        cell.textLabel.text = isIG
-            ? [NSString stringWithFormat:@"Instagram + Edits (%lu)", (unsigned long)list.count]
-            : [NSString stringWithFormat:@"Reddit (%lu)", (unsigned long)list.count];
+        cell.textLabel.text = isIG ? @"Instagram y Edits" : @"Reddit";
 
         NSUInteger onCount = 0;
-        NSString *lastActiveName = @"Default";
         for (NSDictionary *p in list) {
-            if ([p[@"enabled"] boolValue]) {
-                onCount++;
-                lastActiveName = p[@"containerName"] ?: @"Default";
-            }
+            if ([p[@"enabled"] boolValue]) onCount++;
         }
 
-        if (list.count == 0) {
+        if (isIG && self.craneEditsDesync) {
+            cell.detailTextLabel.textColor = [UIColor systemRedColor];
+            cell.detailTextLabel.text = @"Revisar Crane";
+        } else if (list.count == 0) {
             cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = @"Sin contenedores detectados (desliza hacia abajo para refrescar)";
+            cell.detailTextLabel.text = @"Sin cuentas";
         } else if (!masterOn || !appOn || onCount == 0) {
             cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = @"En pausa";
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"En pausa (%lu)", (unsigned long)list.count];
         } else {
             cell.detailTextLabel.textColor = [UIColor systemGreenColor];
-            NSString *baseStatus = (onCount == 1)
-                ? [NSString stringWithFormat:@"Protegido: %@", lastActiveName]
-                : [NSString stringWithFormat:@"%lu contenedores protegidos", (unsigned long)onCount];
-            if (isIG && self.editsContainerCount > 0) {
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ • %lu espejo(s) Edits", baseStatus, (unsigned long)[self mirroredEditsPairedCount]];
-            } else {
-                cell.detailTextLabel.text = baseStatus;
-            }
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu de %lu", (unsigned long)onCount, (unsigned long)list.count];
         }
         return cell;
     }
 
-    if (indexPath.section == 2) {
-        if (indexPath.row == 0) {
-            cell.accessoryType = UITableViewCellAccessoryNone;
-            cell.imageView.image = settingsBadgeIcon(@"network", self.tunnelActive ? [UIColor systemGreenColor] : [UIColor systemOrangeColor]);
-            cell.textLabel.text = @"Túnel Proxy (Shadowrocket)";
-            cell.detailTextLabel.textColor = self.tunnelActive ? [UIColor systemGreenColor] : [UIColor systemOrangeColor];
-            cell.detailTextLabel.text = self.tunnelActive
-                ? [NSString stringWithFormat:@"Conectado (%@ • %@) — Toca para revalidar", self.tunnelInterfaceName, self.tunnelLocalIP]
-                : @"No detectado — Enciende Shadowrocket antes de operar o auditar IP";
-        } else if (indexPath.row == 1) {
-            NSUInteger paired = [self mirroredEditsPairedCount];
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.imageView.image = settingsBadgeIcon(self.craneEditsDesync ? @"exclamationmark.triangle.fill" : @"link",
-                                                     self.craneEditsDesync ? [UIColor systemRedColor] : (paired > 0 ? [UIColor systemPurpleColor] : [UIColor systemGrayColor]));
-            cell.textLabel.text = @"Espejo Edits ↔ Instagram";
-            if (self.craneEditsDesync) {
-                cell.detailTextLabel.textColor = [UIColor systemRedColor];
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"Desincronía en Crane: IG=%@ vs Edits=%@", self.igActiveCraneName, self.editsActiveCraneName];
-            } else if (self.editsContainerCount == 0) {
-                cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-                cell.detailTextLabel.text = @"Sin contenedores de Edits detectados en Crane";
-            } else {
-                cell.detailTextLabel.textColor = [UIColor systemGreenColor];
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu/%lu contenedor(es) emparejados por nombre", (unsigned long)paired, (unsigned long)self.editsContainerCount];
-            }
-        } else if (indexPath.row == 2) {
-            NSArray<NSString *> *conflicts = scanAllContainerIPCollisions(self.state);
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.imageView.image = settingsBadgeIcon(conflicts.count > 0 ? @"exclamationmark.triangle.fill" : @"checkmark.shield.fill",
-                                                     conflicts.count > 0 ? [UIColor systemRedColor] : [UIColor systemGreenColor]);
-            cell.textLabel.text = @"Auditoría de Colisiones (Local)";
-            cell.detailTextLabel.textColor = conflicts.count > 0 ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = conflicts.count > 0
-                ? [NSString stringWithFormat:@"%lu IP(s) repetidas entre contenedores — Toca para ver", (unsigned long)conflicts.count]
-                : @"Sin IPs repetidas entre contenedores auditados";
-        } else if (indexPath.row == 3) {
-            NSDictionary *guard = [self rebootGuardStatusForUUID:nil];
-            NSUInteger cnt = [guard[@"distinctCount"] unsignedIntegerValue];
-            BOOL atLimit = (cnt >= REBOOT_GUARD_MAX_CONTAINERS);
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.imageView.image = settingsBadgeIcon(@"clock.arrow.circlepath",
-                                                     atLimit ? [UIColor systemOrangeColor] : [UIColor systemTealColor]);
-            cell.textLabel.text = @"Guardián de Reinicios (24h)";
-            cell.detailTextLabel.textColor = atLimit ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu/%d contenedores hoy • Uptime físico: %@",
-                                         (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS, formatPhysicalUptimeSummary()];
+    if (indexPath.row == 0) {
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.imageView.image = settingsBadgeIcon(@"network", self.tunnelActive ? [UIColor systemGreenColor] : [UIColor systemOrangeColor]);
+        cell.textLabel.text = @"Túnel Proxy";
+        cell.detailTextLabel.textColor = self.tunnelActive ? [UIColor systemGreenColor] : [UIColor systemOrangeColor];
+        cell.detailTextLabel.text = self.tunnelActive
+            ? [NSString stringWithFormat:@"%@ · OK", self.tunnelInterfaceName]
+            : @"Inactivo";
+    } else if (indexPath.row == 1) {
+        NSArray<NSString *> *conflicts = scanAllContainerIPCollisions(self.state);
+        NSDictionary *guard = [self rebootGuardStatusForUUID:nil];
+        BOOL rebootLimit = ([guard[@"distinctCount"] unsignedIntegerValue] >= REBOOT_GUARD_MAX_CONTAINERS);
+        BOOL hasAlert = (self.craneEditsDesync || conflicts.count > 0);
+
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.imageView.image = settingsBadgeIcon(hasAlert ? @"exclamationmark.triangle.fill" : @"stethoscope",
+                                                 hasAlert ? [UIColor systemRedColor] : (rebootLimit ? [UIColor systemOrangeColor] : [UIColor systemBlueColor]));
+        cell.textLabel.text = @"Diagnóstico";
+        if (hasAlert) {
+            cell.detailTextLabel.textColor = [UIColor systemRedColor];
+            cell.detailTextLabel.text = @"Revisar";
+        } else if (rebootLimit) {
+            cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
+            cell.detailTextLabel.text = @"Límite 24h";
         } else {
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.imageView.image = settingsBadgeIcon(@"shield.lefthalf.filled", [UIColor systemBlueColor]);
-            cell.textLabel.text = @"Arquitectura de Blindaje";
-            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = @"Qué cubre IGFarmShield y qué delegan Choicy, Crane y Shadowrocket";
+            cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+            cell.detailTextLabel.text = @"Todo OK";
         }
-        return cell;
+    } else {
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.imageView.image = settingsBadgeIcon(@"sparkles", [UIColor systemTealColor]);
+        cell.textLabel.text = @"Limpiar basura";
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.detailTextLabel.text = self.isCleaning
+            ? @"Limpiando..."
+            : (self.lastCleanupSummary ?: @"Ejecutar");
     }
-
-    // Sección 3: Higiene rápida segura
-    cell.accessoryType = UITableViewCellAccessoryNone;
-    cell.imageView.image = settingsBadgeIcon(@"doc.on.clipboard.fill", [UIColor systemRedColor]);
-    cell.textLabel.textColor = [UIColor systemRedColor];
-    cell.textLabel.text = @"Vaciar Portapapeles y Cerrar Apps";
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-    cell.detailTextLabel.text = @"Borra el portapapeles y cierra Instagram, Edits y Reddit sin tocar sesiones";
     return cell;
 }
 
@@ -1952,8 +2202,8 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             self.tableView.tableHeaderView = [self buildHeaderBannerView];
             [self.tableView reloadData];
 
-            UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Modo Exclusivo Activado"
-                                                                        message:[NSString stringWithFormat:@"Contenedor activo actual:\n• %@", kept]
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Una cuenta a la vez"
+                                                                        message:[NSString stringWithFormat:@"Activa ahora:\n• %@", kept]
                                                                  preferredStyle:UIAlertControllerStyleAlert];
             [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
             [self presentViewController:ac animated:YES completion:nil];
@@ -1961,103 +2211,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             [self syncAllContainerLocalPlists];
             [self.tableView reloadData];
         }
-    } else if (sender.tag == 12) {
-        self.state[@"showDebugBadge"] = @(isOn);
-        [self syncAllContainerLocalPlists];
-        killAllManagedAppsAsync(nil);
-        [self.tableView reloadData];
     }
-}
-
-- (void)presentEditsMirrorReport {
-    NSMutableArray<NSString *> *pairedLines = [NSMutableArray array];
-    NSMutableArray<NSString *> *unpairedEdits = [NSMutableArray array];
-    NSMutableSet<NSString *> *igNamesLower = [NSMutableSet set];
-
-    for (NSDictionary *ig in self.igContainersList) {
-        NSString *n = ig[@"containerName"] ?: @"Default";
-        [igNamesLower addObject:[n lowercaseString]];
-        if ([self hasMirroredEditsForContainerName:n]) {
-            [pairedLines addObject:[NSString stringWithFormat:@"• %@ ↔ Edits (%@)", n, ig[@"timeZone"] ?: @"America/New_York"]];
-        }
-    }
-
-    for (NSString *k in self.editsContainersByName) {
-        if (![igNamesLower containsObject:k]) {
-            NSDictionary *eMeta = self.editsContainersByName[k];
-            [unpairedEdits addObject:[NSString stringWithFormat:@"• %@", eMeta[@"name"] ?: k]];
-        }
-    }
-
-    NSMutableString *msg = [NSMutableString string];
-    if (self.craneEditsDesync) {
-        [msg appendFormat:@"⚠️ ALERTA DE DESINCRONÍA EN CRANE:\nInstagram activo: %@\nEdits activo: %@\nIguala ambos en Crane antes de abrir Edits.\n\n",
-         self.igActiveCraneName, self.editsActiveCraneName];
-    } else if (self.igActiveCraneName.length > 0 && self.editsActiveCraneName.length > 0) {
-        [msg appendFormat:@"Crane alineado en: %@\n\n", self.igActiveCraneName];
-    }
-
-    if (pairedLines.count > 0) {
-        [msg appendFormat:@"Vinculados en espejo (%lu):\n%@", (unsigned long)pairedLines.count, [pairedLines componentsJoinedByString:@"\n"]];
-    } else {
-        [msg appendString:@"Aún no hay contenedores emparejados.\nCrea en Crane un contenedor de Edits con el mismo nombre exacto que en Instagram."];
-    }
-
-    if (unpairedEdits.count > 0) {
-        [msg appendFormat:@"\n\nContenedores de Edits sin par en Instagram:\n%@", [unpairedEdits componentsJoinedByString:@"\n"]];
-    }
-
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Espejo Edits ↔ Instagram" message:msg preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleDefault handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)presentRebootGuardReport {
-    NSDictionary *guard = [self rebootGuardStatusForUUID:nil];
-    NSUInteger cnt = [guard[@"distinctCount"] unsignedIntegerValue];
-    NSArray<NSString *> *lines = [guard[@"summaryLines"] isKindOfClass:[NSArray class]] ? guard[@"summaryLines"] : @[];
-
-    NSMutableString *msg = [NSMutableString stringWithFormat:
-        @"• Uptime físico real del iPhone: %@\n"
-        @"• Piso Físico Real: ACTIVO (el arranque simulado nunca es más reciente que el arranque real)\n"
-        @"• Reinicios simulados en 24h: %lu/%d contenedores\n\n",
-        formatPhysicalUptimeSummary(), (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS];
-
-    if (lines.count > 0) {
-        [msg appendFormat:@"Contenedores rotados en las últimas 24h:\n%@", [lines componentsJoinedByString:@"\n"]];
-    } else {
-        [msg appendString:@"No hay reinicios simulados registrados en las últimas 24 horas."];
-    }
-
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Guardián de Reinicios (24h)"
-                                                                message:msg
-                                                         preferredStyle:UIAlertControllerStyleAlert];
-    if (lines.count > 0) {
-        [ac addAction:[UIAlertAction actionWithTitle:@"Reiniciar Contador" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
-            [self clearRebootGuardLog];
-        }]];
-    }
-    [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)performSafeClipboardAndAppClose {
-    NSUInteger itemsCount = [UIPasteboard generalPasteboard].items.count;
-    [UIPasteboard generalPasteboard].items = @[];
-
-    __weak typeof(self) weakSelf = self;
-    killAllManagedAppsAsync(^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (!strongSelf) return;
-        NSString *msg = [NSString stringWithFormat:
-            @"• Portapapeles vaciado (%lu ítem(s) eliminados).\n"
-            @"• Procesos cerrados: Instagram, Edits y Reddit.\n"
-            @"• Tus sesiones y datos de Crane permanecen intactos.",
-            (unsigned long)itemsCount];
-        UIAlertController *done = [UIAlertController alertControllerWithTitle:@"Limpieza Segura Completada" message:msg preferredStyle:UIAlertControllerStyleAlert];
-        [done addAction:[UIAlertAction actionWithTitle:@"Listo" style:UIAlertActionStyleDefault handler:nil]];
-        [strongSelf presentViewController:done animated:YES completion:nil];
-    });
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -2069,7 +2223,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         appVC.parentRoot = self;
         if (indexPath.row == 0) {
             appVC.bundleID = BUNDLE_ID_INSTAGRAM;
-            appVC.appTitle = @"Instagram + Edits";
+            appVC.appTitle = @"Instagram y Edits";
             appVC.appStateKey = @"enableIG";
             appVC.containers = self.igContainersList;
         } else {
@@ -2086,48 +2240,26 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         if (indexPath.row == 0) {
             [self refreshAllAsyncWithCompletion:nil];
         } else if (indexPath.row == 1) {
-            [self presentEditsMirrorReport];
+            IGFarmDiagnosticsController *diagVC = [[IGFarmDiagnosticsController alloc] init];
+            diagVC.parentRoot = self;
+            [self.navigationController pushViewController:diagVC animated:YES];
         } else if (indexPath.row == 2) {
-            NSArray<NSString *> *conflicts = scanAllContainerIPCollisions(self.state);
-            NSString *title = conflicts.count > 0 ? @"Colisiones de IP Detectadas" : @"Sin Colisiones de IP";
-            NSString *msg = conflicts.count > 0
-                ? [NSString stringWithFormat:@"Estas cuentas comparten exactamente la misma IP última auditada:\n\n%@\n\nRota tu proxy en Shadowrocket antes de operar.", [conflicts componentsJoinedByString:@"\n"]]
-                : @"Ningún contenedor auditado comparte IP exacta con otro. La auditoría también revisa subredes /24, ISP datacenter y saltos de país al sincronizar cada cuenta.";
-            UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
-            [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleDefault handler:nil]];
-            [self presentViewController:ac animated:YES completion:nil];
-        } else if (indexPath.row == 3) {
-            [self presentRebootGuardReport];
-        } else if (indexPath.row == 4) {
-            NSString *msg =
-                @"Cada capa cumple un rol sin pisarse:\n\n"
-                @"1. Crane: Aísla datos, Keychain e IDFV por contenedor en Instagram, Edits y Reddit.\n\n"
-                @"2. Choicy: Bloquea tweaks innecesarios (Allow: únicamente Crane e IGFarmShield).\n\n"
-                @"3. Shadowrocket: Gestiona el túnel VPN/Proxy y el enrutamiento real de red.\n\n"
-                @"4. IGFarmShield v2.5.1: Coherencia C/CF/ObjC + NSUserDefaults en idioma/zona horaria, Piso Físico Real en boottime/uptime, Guardián de Reinicios (3/24h), pasteboard dinámico por delta, arranque Fail-Closed y espejo Instagram ↔ Edits.";
-            UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Arquitectura de Blindaje" message:msg preferredStyle:UIAlertControllerStyleAlert];
-            [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleDefault handler:nil]];
-            [self presentViewController:ac animated:YES completion:nil];
+            UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Limpiar basura"
+                                                                             message:@"Borra crash logs, temporales de usuario, perfiles viejos y vacía el portapapeles.\n\nNo cierra apps ni borra sesiones."
+                                                                      preferredStyle:UIAlertControllerStyleAlert];
+            [confirm addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+            [confirm addAction:[UIAlertAction actionWithTitle:@"Limpiar" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+                [self executeSafeJunkCleanupAsync];
+            }]];
+            [self presentViewController:confirm animated:YES completion:nil];
         }
-        return;
-    }
-
-    if (indexPath.section == 3) {
-        UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Vaciar Portapapeles y Cerrar Apps"
-                                                                         message:@"Se vaciará el portapapeles del sistema y se cerrarán Instagram, Edits y Reddit para cambiar de contenedor sin residuos."
-                                                                  preferredStyle:UIAlertControllerStyleAlert];
-        [confirm addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
-        [confirm addAction:[UIAlertAction actionWithTitle:@"Ejecutar" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
-            [self performSafeClipboardAndAppClose];
-        }]];
-        [self presentViewController:confirm animated:YES completion:nil];
     }
 }
 
 @end
 
 // ============================================================================
-// 2. LISTA DE CONTENEDORES POR APLICACION
+// 2. LISTA UNIFICADA DE CUENTAS (INSTAGRAM + EDITS / REDDIT)
 // ============================================================================
 @implementation IGFarmAppContainersController
 
@@ -2138,8 +2270,6 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
     self.tableView.delegate = self;
     self.tableView.dataSource = self;
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 64.0;
     self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 
     UIRefreshControl *rc = [[UIRefreshControl alloc] init];
@@ -2173,83 +2303,152 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     }];
 }
 
+- (BOOL)isIGView {
+    return [self.bundleID isEqualToString:BUNDLE_ID_INSTAGRAM];
+}
+
+- (BOOL)shouldShowCraneStatusRow {
+    if (![self isIGView]) return NO;
+    return (self.parentRoot.editsContainerCount > 0 || self.parentRoot.igActiveCraneName.length > 0);
+}
+
+- (NSArray<NSString *> *)currentUnpairedEdits {
+    if (![self isIGView]) return @[];
+    return [self.parentRoot unpairedEditsNames];
+}
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return ([self currentUnpairedEdits].count > 0) ? 3 : 2;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 1 && self.containers.count > 0) return 56.0;
+    return 46.0;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"CONTROL DE LA APLICACIÓN";
-    return [NSString stringWithFormat:@"CONTENEDORES DETECTADOS (%lu)", (unsigned long)self.containers.count];
+    if (section == 0) return @"ESTADO";
+    if (section == 1) return [NSString stringWithFormat:@"CUENTAS (%lu)", (unsigned long)self.containers.count];
+    return @"EDITS SIN EMPAREJAR";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1) {
-        return [self.bundleID isEqualToString:BUNDLE_ID_INSTAGRAM]
-            ? @"Los contenedores nuevos arrancan en pausa (Fail-Closed). Audita el proxy y enciéndelos aquí; los cambios se replican en espejo a su homónimo de Edits."
-            : @"Los contenedores nuevos arrancan en pausa (Fail-Closed). Para crear o borrar contenedores físicamente hazlo desde Crane y desliza hacia abajo para actualizar.";
+        return [self isIGView]
+            ? @"Edits clona el perfil de Instagram al tener el mismo nombre en Crane."
+            : @"Toca una cuenta para auditar su proxy y ajustar su región.";
+    }
+    if (section == 2) {
+        return @"Renombra estos contenedores en Crane igual que en Instagram para vincularlos.";
     }
     return nil;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return 1;
-    return MAX(1, self.containers.count);
+    if (section == 0) return [self shouldShowCraneStatusRow] ? 2 : 1;
+    if (section == 1) return MAX(1, self.containers.count);
+    return [self currentUnpairedEdits].count;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL masterOn = [self.parentRoot.state[@"masterEnabled"] boolValue];
     BOOL appOn = [self.parentRoot.state[self.appStateKey] boolValue];
-    BOOL isIG = [self.bundleID isEqualToString:BUNDLE_ID_INSTAGRAM];
+    BOOL isIG = [self isIGView];
 
     if (indexPath.section == 0) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AppMasterCell"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"AppMasterCell"];
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            cell.textLabel.numberOfLines = 0;
-            cell.detailTextLabel.numberOfLines = 0;
-        }
-        cell.imageView.image = settingsBadgeIcon(@"power", (masterOn && appOn) ? [UIColor systemGreenColor] : [UIColor systemGrayColor]);
-        cell.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
-        cell.textLabel.text = [NSString stringWithFormat:@"Proteger %@", self.appTitle];
-        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-        cell.detailTextLabel.text = !masterOn
-            ? @"Enciende primero la Protección General."
-            : (appOn ? @"Activo en las cuentas habilitadas abajo." : @"En pausa para esta aplicación.");
+        if (indexPath.row == 0) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"AppMasterCell"];
+            if (!cell) {
+                cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"AppMasterCell"];
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            }
+            cell.imageView.image = settingsBadgeIcon(@"power", (masterOn && appOn) ? [UIColor systemGreenColor] : [UIColor systemGrayColor]);
+            cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
+            cell.textLabel.numberOfLines = 1;
+            cell.textLabel.text = isIG ? @"Proteger Instagram y Edits" : @"Proteger Reddit";
 
-        UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : [[UISwitch alloc] init];
-        [sw removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
-        sw.on = appOn;
-        sw.enabled = masterOn;
-        [sw addTarget:self action:@selector(toggleAppMaster:) forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = sw;
+            UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : [[UISwitch alloc] init];
+            [sw removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
+            sw.on = appOn;
+            sw.enabled = masterOn;
+            [sw addTarget:self action:@selector(toggleAppMaster:) forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = sw;
+            return cell;
+        }
+
+        // Fila compacta de estado activo en Crane (solo nombres humanos, nunca UUIDs)
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"CraneSyncCell"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"CraneSyncCell"];
+        }
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        cell.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightRegular];
+        cell.textLabel.numberOfLines = 1;
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+        cell.detailTextLabel.numberOfLines = 1;
+
+        if (self.parentRoot.craneEditsDesync) {
+            cell.imageView.image = settingsBadgeIcon(@"exclamationmark.triangle.fill", [UIColor systemRedColor]);
+            cell.textLabel.text = @"Crane (IG y Edits)";
+            cell.detailTextLabel.textColor = [UIColor systemRedColor];
+            cell.detailTextLabel.text = @"Cruzados";
+        } else if (self.parentRoot.editsContainerCount > 0) {
+            NSString *aligned = self.parentRoot.igActiveCraneName.length > 0
+                ? self.parentRoot.igActiveCraneName
+                : (self.parentRoot.editsActiveCraneName.length > 0 ? self.parentRoot.editsActiveCraneName : @"Listo");
+            cell.imageView.image = settingsBadgeIcon(@"link", [UIColor systemGreenColor]);
+            cell.textLabel.text = @"Activo en Crane";
+            cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+            cell.detailTextLabel.text = aligned;
+        } else {
+            cell.imageView.image = settingsBadgeIcon(@"checkmark.circle.fill", [UIColor systemBlueColor]);
+            cell.textLabel.text = @"Activo en Crane";
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.detailTextLabel.text = self.parentRoot.igActiveCraneName;
+        }
+        return cell;
+    }
+
+    if (indexPath.section == 2) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"UnpairedEditsCell"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"UnpairedEditsCell"];
+        }
+        NSArray<NSString *> *unpaired = [self currentUnpairedEdits];
+        NSString *name = (indexPath.row < (NSInteger)unpaired.count) ? unpaired[indexPath.row] : @"Edits";
+        cell.imageView.image = settingsBadgeIcon(@"exclamationmark.circle.fill", [UIColor systemOrangeColor]);
+        cell.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightRegular];
+        cell.textLabel.text = name;
+        cell.detailTextLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightRegular];
+        cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
+        cell.detailTextLabel.text = @"Sin par en IG";
         return cell;
     }
 
     if (self.containers.count == 0) {
         UITableViewCell *empty = [tableView dequeueReusableCellWithIdentifier:@"EmptyCell"];
         if (!empty) {
-            empty = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"EmptyCell"];
+            empty = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"EmptyCell"];
             empty.selectionStyle = UITableViewCellSelectionStyleNone;
-            empty.textLabel.numberOfLines = 0;
-            empty.detailTextLabel.numberOfLines = 0;
         }
-        empty.textLabel.text = @"Sin contenedores detectados";
-        empty.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-        empty.detailTextLabel.text = @"Crea contenedores en Crane y desliza hacia abajo para sincronizar.";
+        empty.textLabel.textColor = [UIColor secondaryLabelColor];
+        empty.textLabel.text = @"Sin contenedores (desliza para actualizar)";
         return empty;
     }
 
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"ContainerRowCell"];
     if (!cell) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"ContainerRowCell"];
-        cell.textLabel.numberOfLines = 0;
-        cell.detailTextLabel.numberOfLines = 0;
     }
+    cell.textLabel.numberOfLines = 1;
+    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    cell.detailTextLabel.numberOfLines = 1;
+    cell.detailTextLabel.lineBreakMode = NSLineBreakByTruncatingTail;
 
     NSDictionary *prof = self.containers[indexPath.row];
     NSString *uuid = prof[@"containerUUID"] ?: @"Default";
     NSString *craneID = prof[@"craneIdentifier"] ?: uuid;
+    NSString *mcmUUID = prof[@"mcmUUID"] ?: @"";
     NSString *cName = prof[@"containerName"] ?: @"Default";
     BOOL contOn = [prof[@"enabled"] boolValue];
     BOOL effectiveOn = (masterOn && appOn && contOn);
@@ -2259,35 +2458,34 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     BOOL isCurrentInCrane = (activeID.length > 0 &&
                              ([activeID caseInsensitiveCompare:uuid] == NSOrderedSame ||
                               [activeID caseInsensitiveCompare:craneID] == NSOrderedSame ||
+                              (mcmUUID.length > 0 && [activeID caseInsensitiveCompare:mcmUUID] == NSOrderedSame) ||
                               [activeID caseInsensitiveCompare:cName] == NSOrderedSame));
     BOOL hasEditsMirror = isIG && [self.parentRoot hasMirroredEditsForContainerName:cName];
 
     cell.imageView.image = settingsBadgeIcon(isCurrentInCrane ? @"checkmark.circle.fill" : @"shippingbox.fill",
                                              effectiveOn ? [UIColor systemBlueColor] : [UIColor systemGrayColor]);
     cell.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
+    cell.textLabel.text = cName;
 
-    NSMutableString *titleStr = [NSMutableString stringWithString:cName];
-    if (isCurrentInCrane) [titleStr appendString:@" • Activo"];
-    if (hasEditsMirror) [titleStr appendString:@" • Edits"];
-    cell.textLabel.text = titleStr;
-
-    NSString *tz = prof[@"timeZone"] ?: @"America/New_York";
-    NSString *loc = prof[@"localeID"] ?: @"en_US";
-    NSString *lastIP = prof[@"lastSyncedIP"] ?: @"Sin auditar";
+    NSString *cityTZ = shortTimezoneCityName(prof[@"timeZone"]);
     NSString *auditSt = prof[@"lastAuditStatus"] ?: @"PENDIENTE";
+    NSString *appScope = isIG ? (hasEditsMirror ? @"IG + Edits" : @"Solo IG") : @"Reddit";
 
     if (effectiveOn) {
         if ([auditSt isEqualToString:@"RIESGO"]) {
             cell.detailTextLabel.textColor = [UIColor systemRedColor];
-        } else if ([auditSt isEqualToString:@"ADVERTENCIA"]) {
+        } else if (isAuditWarningStatus(auditSt)) {
             cell.detailTextLabel.textColor = [UIColor systemOrangeColor];
-        } else {
+        } else if ([auditSt isEqualToString:@"LIMPIA"]) {
             cell.detailTextLabel.textColor = [UIColor systemGreenColor];
+        } else {
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
         }
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"● %@ • %@ (%@)\nIP: %@", auditSt, tz, loc, lastIP];
+        NSString *auditLabel = [auditSt isEqualToString:@"PENDIENTE"] ? @"Sin auditar" : [auditSt capitalizedString];
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %@ · %@", appScope, cityTZ, auditLabel];
     } else {
         cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-        cell.detailTextLabel.text = [NSString stringWithFormat:@"○ En pausa • %@ (%@)", tz, loc];
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · En pausa", appScope];
     }
 
     UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : [[UISwitch alloc] init];
@@ -2318,11 +2516,51 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     [self.tableView reloadData];
 }
 
+- (void)presentCraneAlignmentInfo {
+    NSString *title = self.parentRoot.craneEditsDesync ? @"Contenedores cruzados" : @"Crane sincronizado";
+    NSString *msg = nil;
+
+    if (self.parentRoot.craneEditsDesync) {
+        msg = [NSString stringWithFormat:
+            @"Instagram está en: %@\nEdits está en: %@\n\nSelecciona el mismo nombre en ambas apps dentro de Crane antes de abrir Edits.",
+            self.parentRoot.igActiveCraneName,
+            self.parentRoot.editsActiveCraneName];
+    } else if (self.parentRoot.editsContainerCount > 0) {
+        NSUInteger paired = [self.parentRoot mirroredEditsPairedCount];
+        NSString *active = self.parentRoot.igActiveCraneName.length > 0 ? self.parentRoot.igActiveCraneName : @"Listo";
+        msg = [NSString stringWithFormat:
+            @"Activo ahora: %@\nCuentas con Edits vinculado: %lu\n\nNo necesitas igualar IDs internos: solo usa el mismo nombre en Instagram y Edits dentro de Crane.",
+            active, (unsigned long)paired];
+    } else {
+        msg = [NSString stringWithFormat:@"Contenedor activo en Crane: %@", self.parentRoot.igActiveCraneName];
+    }
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    triggerHaptic();
+
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        [self presentCraneAlignmentInfo];
+        return;
+    }
+
+    if (indexPath.section == 2) {
+        NSArray<NSString *> *unpaired = [self currentUnpairedEdits];
+        NSString *name = (indexPath.row < (NSInteger)unpaired.count) ? unpaired[indexPath.row] : @"Edits";
+        NSString *msg = [NSString stringWithFormat:@"\"%@\" no coincide con ningún nombre en Instagram.\n\nRenómbralo en Crane igual que su cuenta de Instagram y desliza hacia abajo aquí para emparejarlo.", name];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Edits sin par" message:msg preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+
     if (indexPath.section != 1 || indexPath.row >= (NSInteger)self.containers.count) return;
 
-    triggerHaptic();
     NSDictionary *prof = self.containers[indexPath.row];
     IGFarmContainerDetailController *detailVC = [[IGFarmContainerDetailController alloc] init];
     detailVC.bundleID = self.bundleID;
@@ -2335,7 +2573,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 @end
 
 // ============================================================================
-// 3. DETALLE Y PERFIL DEL CONTENEDOR (AUDITORIA LOCAL + GUARDIAN 24H)
+// 3. DETALLE DE CUENTA (SIN UUIDS, EN ESPAÑOL COMPACTO)
 // ============================================================================
 @implementation IGFarmContainerDetailController
 
@@ -2344,8 +2582,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
     self.tableView.delegate = self;
     self.tableView.dataSource = self;
-    self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 60.0;
+    self.tableView.rowHeight = 46.0;
     self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:self.tableView];
 }
@@ -2354,7 +2591,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     [super viewWillAppear:animated];
     NSMutableDictionary *fresh = [self.parentRoot profileForUUID:self.containerUUID];
     if (fresh) self.profile = fresh;
-    self.title = self.profile[@"containerName"] ?: @"Contenedor";
+    self.title = self.profile[@"containerName"] ?: @"Cuenta";
     [self.tableView reloadData];
 }
 
@@ -2377,18 +2614,17 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     NSDictionary *updatedGuard = [self.parentRoot rebootGuardStatusForUUID:self.containerUUID];
     NSUInteger cnt = [updatedGuard[@"distinctCount"] unsignedIntegerValue];
     NSString *msg = [NSString stringWithFormat:
-        @"• Nuevo BootUUID aplicado.\n"
-        @"• Encendido simulado: %@\n"
-        @"• Piso físico real: %@\n"
-        @"• Guardián 24h: %lu/%d contenedores rotados.",
+        @"Encendido simulado: %@\n"
+        @"Piso físico: %@\n"
+        @"Rotados hoy: %lu/%d",
         formatBootUptimeSummary(self.profile),
         formatPhysicalUptimeSummary(),
         (unsigned long)cnt,
         REBOOT_GUARD_MAX_CONTAINERS];
-    UIAlertController *done = [UIAlertController alertControllerWithTitle:@"Reinicio Simulado (Piso Seguro)"
+    UIAlertController *done = [UIAlertController alertControllerWithTitle:@"Reinicio simulado"
                                                                   message:msg
                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [done addAction:[UIAlertAction actionWithTitle:@"Listo" style:UIAlertActionStyleDefault handler:nil]];
+    [done addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:done animated:YES completion:nil];
 }
 
@@ -2401,17 +2637,14 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     if (wouldExceed) {
         NSString *listStr = summaryLines.count > 0 ? [summaryLines componentsJoinedByString:@"\n"] : @"• (Sin detalle)";
         NSString *msg = [NSString stringWithFormat:
-            @"Ya rotaste el arranque en %lu contenedores distintos en las últimas 24h:\n\n%@\n\n"
-            @"Uptime físico real del iPhone: %@.\n"
-            @"Rotar demasiadas cuentas seguidas puede generar un patrón anómalo. "
-            @"El Piso Físico Real evita contradicciones de reloj, pero conviene espaciar esta acción.",
-            (unsigned long)distinctCount, listStr, formatPhysicalUptimeSummary()];
+            @"Ya rotaste %lu cuentas hoy:\n\n%@\n\nConviene espaciar esta acción para evitar patrones.",
+            (unsigned long)distinctCount, listStr];
 
-        UIAlertController *warn = [UIAlertController alertControllerWithTitle:@"Límite Preventivo (3/24h)"
+        UIAlertController *warn = [UIAlertController alertControllerWithTitle:@"Límite hoy (3/24h)"
                                                                       message:msg
                                                                preferredStyle:UIAlertControllerStyleAlert];
-        [warn addAction:[UIAlertAction actionWithTitle:@"Cancelar (Recomendado)" style:UIAlertActionStyleCancel handler:nil]];
-        [warn addAction:[UIAlertAction actionWithTitle:@"Rotar de Todos Modos" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+        [warn addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+        [warn addAction:[UIAlertAction actionWithTitle:@"Rotar igual" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
             [self executeSimulatedRebootNow];
         }]];
         [self presentViewController:warn animated:YES completion:nil];
@@ -2429,18 +2662,19 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     switch (section) {
-        case 0: return @"1. CONTROL Y AUDITORÍA LOCAL";
-        case 1: return @"2. MÓDULOS DE COHERENCIA PASIVA";
-        case 2: return @"3. PERFIL ACTIVO (TOCA PARA COPIAR)";
-        case 3: return @"4. ACCIONES DEL CONTENEDOR";
+        case 0: return @"ESTADO";
+        case 1: return @"RED Y REGIÓN";
+        case 2: return @"PROTECCIONES";
+        case 3: return @"MANTENIMIENTO";
         default: return nil;
     }
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    BOOL isIG = [self.bundleID isEqualToString:BUNDLE_ID_INSTAGRAM];
     switch (section) {
-        case 0: return 4;
-        case 1: return 4;
+        case 0: return isIG ? 2 : 1;
+        case 1: return 3;
         case 2: return 4;
         case 3: return 2;
         default: return 0;
@@ -2451,193 +2685,114 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     BOOL contOn = [self.profile[@"enabled"] boolValue];
     BOOL isIG = [self.bundleID isEqualToString:BUNDLE_ID_INSTAGRAM];
 
-    if (indexPath.section == 0 && indexPath.row == 0) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DetailMainSwitch"];
+    if ((indexPath.section == 0 && indexPath.row == 0) || indexPath.section == 2) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DetailSwitch"];
         if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"DetailMainSwitch"];
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"DetailSwitch"];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            cell.textLabel.numberOfLines = 0;
-            cell.detailTextLabel.numberOfLines = 0;
         }
-        cell.imageView.image = settingsBadgeIcon(@"ghost.custom", contOn ? [UIColor colorWithRed:0.10 green:0.15 blue:0.34 alpha:1.0] : [UIColor systemGrayColor]);
-        cell.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
-        cell.textLabel.text = @"Proteger esta Cuenta";
-        cell.detailTextLabel.textColor = contOn ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
-        cell.detailTextLabel.text = contOn ? @"Activo • Aplicando perfil pasivo al contenedor." : @"En pausa (Fail-Closed) • Audita el proxy antes de activar.";
+        cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
+        cell.textLabel.numberOfLines = 1;
 
         UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : [[UISwitch alloc] init];
         [sw removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
-        sw.on = contOn;
-        sw.tag = 100;
         [sw addTarget:self action:@selector(toggleDetailSwitch:) forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = sw;
+
+        if (indexPath.section == 0) {
+            cell.imageView.image = settingsBadgeIcon(@"ghost.custom", contOn ? [UIColor colorWithRed:0.10 green:0.15 blue:0.34 alpha:1.0] : [UIColor systemGrayColor]);
+            cell.textLabel.text = @"Proteger cuenta";
+            sw.on = contOn;
+            sw.enabled = YES;
+            sw.tag = 100;
+        } else {
+            NSArray *icons = @[@"cpu", @"globe", @"battery.100", @"eye.slash.fill"];
+            NSArray *colors = @[[UIColor systemPurpleColor], [UIColor systemTealColor], [UIColor systemGreenColor], [UIColor systemIndigoColor]];
+            NSArray *titles = @[@"Arranque y equipo", @"Hora e idioma", @"Batería y sensores", @"Entorno limpio"];
+            NSArray *keys = @[@"spoofIDs", @"spoofLocation", @"spoofHardware", @"spoofSecurity"];
+
+            cell.imageView.image = settingsBadgeIcon(icons[indexPath.row], contOn ? colors[indexPath.row] : [UIColor systemGrayColor]);
+            cell.textLabel.text = titles[indexPath.row];
+            NSString *k = keys[indexPath.row];
+            sw.on = (self.profile[k] == nil) ? YES : [self.profile[k] boolValue];
+            sw.enabled = contOn;
+            sw.tag = 200 + indexPath.row;
+        }
         return cell;
     }
 
-    if (indexPath.section == 0) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DetailActionRow"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"DetailActionRow"];
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            cell.textLabel.numberOfLines = 0;
-            cell.detailTextLabel.numberOfLines = 0;
-        }
-        cell.textLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
-        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DetailValue1"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DetailValue1"];
+    }
+    cell.accessoryView = nil;
+    cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
+    cell.textLabel.textColor = [UIColor labelColor];
+    cell.textLabel.numberOfLines = 1;
+    cell.detailTextLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightRegular];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.detailTextLabel.numberOfLines = 1;
 
-        if (indexPath.row == 1) {
-            cell.imageView.image = settingsBadgeIcon(@"checkmark.shield.fill", [UIColor systemBlueColor]);
-            cell.textLabel.textColor = [UIColor systemBlueColor];
-            cell.textLabel.text = @"Auditar Proxy y Sincronizar Región";
-            NSString *st = self.profile[@"lastAuditStatus"] ?: @"PENDIENTE";
-            NSInteger sc = [self.profile[@"lastAuditScore"] integerValue];
-            cell.detailTextLabel.text = [st isEqualToString:@"PENDIENTE"]
-                ? @"Verifica colisiones, datacenter y fija hora/idioma (requiere Shadowrocket)"
-                : [NSString stringWithFormat:@"Último: %@ (%ld/100) • IP: %@", st, (long)sc, self.profile[@"lastSyncedIP"] ?: @"-"];
-        } else if (indexPath.row == 2) {
-            cell.imageView.image = settingsBadgeIcon(@"clock.fill", [UIColor systemTealColor]);
-            cell.textLabel.textColor = [UIColor labelColor];
-            cell.textLabel.text = @"Elegir Zona Horaria e Idioma Manual";
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"Actual: %@ (%@)", self.profile[@"timeZone"] ?: @"America/New_York", self.profile[@"localeID"] ?: @"en_US"];
-        } else {
-            NSArray *hist = [self.profile[@"ipHistory"] isKindOfClass:[NSArray class]] ? self.profile[@"ipHistory"] : @[];
-            cell.imageView.image = settingsBadgeIcon(@"list.bullet.rectangle.portrait.fill", [UIColor systemIndigoColor]);
-            cell.textLabel.textColor = [UIColor labelColor];
-            cell.textLabel.text = [NSString stringWithFormat:@"Historial Local de IPs (%lu)", (unsigned long)hist.count];
-            cell.detailTextLabel.text = hist.count > 0
-                ? @"Revisa las últimas IPs auditadas en este contenedor o limpia el registro"
-                : @"Aún no hay auditorías guardadas para esta cuenta";
-        }
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        NSString *cName = self.profile[@"containerName"] ?: @"Default";
+        BOOL hasEdits = isIG && [self.parentRoot hasMirroredEditsForContainerName:cName];
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.imageView.image = settingsBadgeIcon(@"link", hasEdits ? [UIColor systemPurpleColor] : [UIColor systemGrayColor]);
+        cell.textLabel.text = @"Espejo Edits";
+        cell.detailTextLabel.textColor = hasEdits ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
+        cell.detailTextLabel.text = hasEdits ? @"Vinculado" : @"Sin crear";
         return cell;
     }
 
     if (indexPath.section == 1) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DetailModSwitch"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"DetailModSwitch"];
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
-            cell.textLabel.numberOfLines = 0;
-            cell.detailTextLabel.numberOfLines = 0;
-        }
-
-        NSArray *icons = @[@"cpu", @"globe", @"battery.100", @"eye.slash.fill"];
-        NSArray *colors = @[[UIColor systemPurpleColor], [UIColor systemTealColor], [UIColor systemGreenColor], [UIColor systemIndigoColor]];
-        NSArray *titles = @[
-            @"Arranque y Hostname (Piso Físico)",
-            @"Zona Horaria e Idioma (C + CF + ObjC)",
-            @"Batería y Sensores Orgánicos",
-            @"Higiene de Entorno"
-        ];
-        NSArray *subtitles = @[
-            @"Alinea BootSessionUUID, boottime, uptime y hostname respetando el arranque físico real.",
-            @"Sincroniza TZ POSIX, CFTimeZone/NSTimeZone, CFLocale/NSLocale y NSUserDefaults.",
-            @"Aísla batería (monitoring flag), volumen, brillo y pasteboardCount dinámico por delta.",
-            @"Limpia variables DYLD/CRANE de NSProcessInfo y oculta el archivo local del tweak."
-        ];
-        NSArray *keys = @[@"spoofIDs", @"spoofLocation", @"spoofHardware", @"spoofSecurity"];
-
-        cell.imageView.image = settingsBadgeIcon(icons[indexPath.row], colors[indexPath.row]);
-        cell.textLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightSemibold];
-        cell.textLabel.text = titles[indexPath.row];
-        cell.detailTextLabel.font = [UIFont systemFontOfSize:12.0];
-        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-        cell.detailTextLabel.text = subtitles[indexPath.row];
-
-        UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : [[UISwitch alloc] init];
-        [sw removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
-        NSString *k = keys[indexPath.row];
-        sw.on = (self.profile[k] == nil) ? YES : [self.profile[k] boolValue];
-        sw.enabled = contOn;
-        sw.tag = 200 + indexPath.row;
-        [sw addTarget:self action:@selector(toggleDetailSwitch:) forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = sw;
-        return cell;
-    }
-
-    if (indexPath.section == 2) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DetailInfoCell"];
-        if (!cell) {
-            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"DetailInfoCell"];
-            cell.textLabel.numberOfLines = 0;
-            cell.detailTextLabel.numberOfLines = 0;
-            cell.textLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
-            cell.detailTextLabel.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightRegular];
-        }
-
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         if (indexPath.row == 0) {
-            NSString *cName = self.profile[@"containerName"] ?: @"Default";
-            BOOL hasEdits = isIG && [self.parentRoot hasMirroredEditsForContainerName:cName];
-            cell.textLabel.text = @"Contenedor Crane";
-            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-            if (isIG) {
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"Nombre: %@\nID:     %@\nIDFV:   Gestionado nativamente por Crane\nEdits:  %@",
-                                             cName,
-                                             self.profile[@"craneIdentifier"] ?: self.containerUUID,
-                                             hasEdits ? @"Vinculado en espejo (mismo perfil)" : @"Sin contenedor homónimo en Crane"];
+            cell.imageView.image = settingsBadgeIcon(@"checkmark.shield.fill", [UIColor systemBlueColor]);
+            cell.textLabel.textColor = [UIColor systemBlueColor];
+            cell.textLabel.text = @"Auditar proxy";
+            NSString *st = self.profile[@"lastAuditStatus"] ?: @"PENDIENTE";
+            NSInteger sc = [self.profile[@"lastAuditScore"] integerValue];
+            if ([st isEqualToString:@"PENDIENTE"]) {
+                cell.detailTextLabel.text = @"Pendiente";
             } else {
-                cell.detailTextLabel.text = [NSString stringWithFormat:@"Nombre: %@\nID:     %@\nIDFV:   Gestionado nativamente por Crane",
-                                             cName,
-                                             self.profile[@"craneIdentifier"] ?: self.containerUUID];
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld/100", (long)sc];
+                cell.detailTextLabel.textColor = [st isEqualToString:@"LIMPIA"]
+                    ? [UIColor systemGreenColor]
+                    : (isAuditWarningStatus(st) ? [UIColor systemOrangeColor] : [UIColor systemRedColor]);
             }
         } else if (indexPath.row == 1) {
-            BOOL on = [self isModOn:@"spoofIDs"];
-            cell.textLabel.text = @"Arranque y Hostname";
-            cell.detailTextLabel.textColor = on ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = on
-                ? [NSString stringWithFormat:@"BootUUID:  %@\nEncendido: %@\nFísico:    %@ (piso seguro)\nHostname:  iPhone / iPhone.local",
-                   self.profile[@"bootSessionUUID"], formatBootUptimeSummary(self.profile), formatPhysicalUptimeSummary()]
-                : [NSString stringWithFormat:@"En pausa (uptime real: %@)", formatPhysicalUptimeSummary()];
-        } else if (indexPath.row == 2) {
-            BOOL on = [self isModOn:@"spoofLocation"];
-            cell.textLabel.text = @"Región y Última Auditoría";
-            cell.detailTextLabel.textColor = on ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = on
-                ? [NSString stringWithFormat:@"Zona Horaria: %@\nIdioma:       %@\nUbicación:    %@\nÚltima IP:    %@ (%@)",
-                   self.profile[@"timeZone"] ?: @"America/New_York",
-                   self.profile[@"localeID"] ?: @"en_US",
-                   self.profile[@"cityCountry"] ?: @"No anclado",
-                   self.profile[@"lastSyncedIP"] ?: @"Sin auditar",
-                   self.profile[@"ispName"] ?: @"-"]
-                : [NSString stringWithFormat:@"En pausa (hora real: %@)", [[NSTimeZone localTimeZone] name]];
+            cell.imageView.image = settingsBadgeIcon(@"clock.fill", [UIColor systemTealColor]);
+            cell.textLabel.text = @"Región manual";
+            cell.detailTextLabel.text = shortTimezoneCityName(self.profile[@"timeZone"]);
         } else {
-            BOOL on = [self isModOn:@"spoofHardware"];
-            int bat = (int)([self.profile[@"batteryLevel"] floatValue] * 100.0f);
-            int vol = (int)([self.profile[@"audioVolume"] floatValue] * 100.0f);
-            int bri = (int)([self.profile[@"brightness"] floatValue] * 100.0f);
-            NSInteger pb = [self.profile[@"pasteboardCount"] integerValue];
-            cell.textLabel.text = @"Sensores Base";
-            cell.detailTextLabel.textColor = on ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
-            cell.detailTextLabel.text = on
-                ? [NSString stringWithFormat:@"Batería: %d%% • Volumen: %d%%\nBrillo:  %d%% • Pasteboard base: %ld (+delta)", bat, vol, bri, (long)pb]
-                : @"En pausa (sensores reales del equipo)";
+            NSArray *hist = [self.profile[@"ipHistory"] isKindOfClass:[NSArray class]] ? self.profile[@"ipHistory"] : @[];
+            cell.imageView.image = settingsBadgeIcon(@"list.bullet.rectangle.portrait.fill", [UIColor systemIndigoColor]);
+            cell.textLabel.text = @"Historial de IPs";
+            cell.detailTextLabel.text = hist.count > 0
+                ? (self.profile[@"lastSyncedIP"] ?: [NSString stringWithFormat:@"%lu", (unsigned long)hist.count])
+                : @"Vacío";
         }
         return cell;
     }
 
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DetailQuickAction"];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"DetailQuickAction"];
-        cell.textLabel.numberOfLines = 0;
-        cell.detailTextLabel.numberOfLines = 0;
-    }
-    cell.textLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-
+    // Sección 3: Mantenimiento
+    cell.accessoryType = UITableViewCellAccessoryNone;
     if (indexPath.row == 0) {
+        int bat = (int)([self.profile[@"batteryLevel"] floatValue] * 100.0f);
+        int vol = (int)([self.profile[@"audioVolume"] floatValue] * 100.0f);
         cell.imageView.image = settingsBadgeIcon(@"bolt.batteryblock.fill", [UIColor systemBlueColor]);
         cell.textLabel.textColor = [UIColor systemBlueColor];
-        cell.textLabel.text = @"Variar Batería y Sensores";
-        cell.detailTextLabel.text = @"Genera nuevos valores base sin tocar BootUUID ni región.";
+        cell.textLabel.text = @"Renovar sensores";
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%d%% · Vol %d%%", bat, vol];
     } else {
         NSDictionary *guard = [self.parentRoot rebootGuardStatusForUUID:self.containerUUID];
         NSUInteger cnt = [guard[@"distinctCount"] unsignedIntegerValue];
         BOOL warnLimit = [guard[@"wouldExceedLimit"] boolValue];
         cell.imageView.image = settingsBadgeIcon(@"arrow.clockwise.circle.fill", warnLimit ? [UIColor systemRedColor] : [UIColor systemOrangeColor]);
         cell.textLabel.textColor = warnLimit ? [UIColor systemRedColor] : [UIColor systemOrangeColor];
-        cell.textLabel.text = @"Simular Reinicio del Teléfono";
-        cell.detailTextLabel.text = warnLimit
-            ? [NSString stringWithFormat:@"Límite preventivo alcanzado (%lu/%d en 24h) — Pedirá confirmación", (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS]
-            : [NSString stringWithFormat:@"Rota BootUUID respetando piso físico • Guardián 24h: %lu/%d", (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS];
+        cell.textLabel.text = @"Simular reinicio";
+        cell.detailTextLabel.textColor = warnLimit ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
+        cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · %lu/%d", formatBootUptimeSummary(self.profile), (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS];
     }
     return cell;
 }
@@ -2683,19 +2838,19 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         @[@"Brasil (Sao Paulo)", @"America/Sao_Paulo", @"pt_BR", @"BR"]
     ];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Zona Horaria e Idioma"
-                                                                   message:@"Selecciona un perfil regional para este contenedor."
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Región manual"
+                                                                   message:nil
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
 
     for (NSArray<NSString *> *preset in presets) {
         [sheet addAction:[UIAlertAction actionWithTitle:preset[0] style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-            [self applyManualRegionTZ:preset[1] locale:preset[2] country:preset[3] label:[NSString stringWithFormat:@"Manual (%@)", preset[0]]];
+            [self applyManualRegionTZ:preset[1] locale:preset[2] country:preset[3] label:preset[0]];
         }]];
     }
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"Escribir manualmente..." style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
-        UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Región Personalizada"
-                                                                        message:@"Ejemplo: America/New_York y en_US"
+    [sheet addAction:[UIAlertAction actionWithTitle:@"Personalizada..." style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"Región personalizada"
+                                                                        message:@"Zona IANA e idioma (ej. America/New_York · en_US)"
                                                                  preferredStyle:UIAlertControllerStyleAlert];
         [prompt addTextFieldWithConfigurationHandler:^(UITextField *tf) {
             tf.placeholder = @"America/New_York";
@@ -2715,10 +2870,10 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
                 NSString *cleanLoc = locIn.length > 0 ? locIn : @"en_US";
                 NSArray *parts = [cleanLoc componentsSeparatedByString:@"_"];
                 NSString *cc = (parts.count == 2) ? [parts[1] uppercaseString] : @"";
-                [self applyManualRegionTZ:tzIn locale:cleanLoc country:cc label:@"Manual personalizado"];
+                [self applyManualRegionTZ:tzIn locale:cleanLoc country:cc label:@"Personalizada"];
             } else {
-                UIAlertController *err = [UIAlertController alertControllerWithTitle:@"Zona Horaria Inválida"
-                                                                             message:@"Usa un identificador IANA válido, por ejemplo America/New_York o Europe/Madrid."
+                UIAlertController *err = [UIAlertController alertControllerWithTitle:@"Zona inválida"
+                                                                             message:@"Usa un formato IANA válido como America/New_York."
                                                                       preferredStyle:UIAlertControllerStyleAlert];
                 [err addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
                 [self presentViewController:err animated:YES completion:nil];
@@ -2762,10 +2917,10 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     NSString *tIf = nil;
     NSString *tIP = nil;
     if (!detectLiveProxyTunnel(&tIf, &tIP)) {
-        UIAlertController *blocked = [UIAlertController alertControllerWithTitle:@"Túnel Proxy No Detectado"
-                                                                         message:@"Enciende Shadowrocket antes de auditar para evitar exponer o anclar tu IP residencial real."
+        UIAlertController *blocked = [UIAlertController alertControllerWithTitle:@"Proxy inactivo"
+                                                                         message:@"Enciende Shadowrocket antes de auditar esta cuenta."
                                                                   preferredStyle:UIAlertControllerStyleAlert];
-        [blocked addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleDefault handler:nil]];
+        [blocked addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:blocked animated:YES completion:nil];
         return;
     }
@@ -2784,8 +2939,8 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             if (!strongSelf) return;
 
             if (!parsed || error) {
-                UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Error de Conexión"
-                                                                            message:@"No se pudo consultar la IP a través del túnel. Verifica que tu proxy en Shadowrocket tenga salida a internet."
+                UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Sin respuesta"
+                                                                            message:@"Revisa que tu proxy en Shadowrocket tenga salida a internet."
                                                                      preferredStyle:UIAlertControllerStyleAlert];
                 [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
                 [strongSelf presentViewController:ac animated:YES completion:nil];
@@ -2801,38 +2956,34 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             NSString *isp = parsed[@"isp"];
             NSString *cc = parsed[@"cc"];
             NSString *city = parsed[@"city"];
-            NSString *region = parsed[@"region"];
             NSString *tz = parsed[@"tz"];
             NSString *localeID = localeForCountryCode(cc);
 
             NSMutableString *report = [NSMutableString stringWithFormat:
-                @"• Estado: %@ (%ld/100)\n"
-                @"• Túnel: %@\n"
-                @"• IP: %@\n"
-                @"• ISP: %@\n"
-                @"• Ubicación: %@, %@ (%@)\n"
-                @"• Región: %@ (%@)",
-                status, (long)score, tIf, ip, isp, city, region, cc, tz, localeID];
+                @"IP: %@ (%@)\n"
+                @"ISP: %@\n"
+                @"Región: %@, %@ · %@ (%@)",
+                ip, tIf, isp, city, cc, shortTimezoneCityName(tz), localeID];
 
             if (warnings.count > 0) {
-                [report appendFormat:@"\n\nAlertas detectadas:\n• %@", [warnings componentsJoinedByString:@"\n• "]];
+                [report appendFormat:@"\n\nAlertas:\n• %@", [warnings componentsJoinedByString:@"\n• "]];
             }
             if (![strongSelf.profile[@"enabled"] boolValue]) {
-                [report appendString:@"\n\nNota: esta cuenta sigue en pausa (Fail-Closed). Activa \"Proteger esta Cuenta\" cuando estés listo."];
+                [report appendString:@"\n\nEnciende \"Proteger cuenta\" cuando estés listo."];
             }
 
             if (score < 80) {
-                UIAlertController *warnAlert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Auditoría Local: %@", status]
+                UIAlertController *warnAlert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"%@ (%ld/100)", status, (long)score]
                                                                                    message:report
                                                                             preferredStyle:UIAlertControllerStyleAlert];
-                [warnAlert addAction:[UIAlertAction actionWithTitle:@"Cancelar (Rotar Proxy)" style:UIAlertActionStyleCancel handler:nil]];
-                [warnAlert addAction:[UIAlertAction actionWithTitle:@"Guardar de Todos Modos" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+                [warnAlert addAction:[UIAlertAction actionWithTitle:@"Cancelar" style:UIAlertActionStyleCancel handler:nil]];
+                [warnAlert addAction:[UIAlertAction actionWithTitle:@"Guardar igual" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
                     [strongSelf commitAuditGeo:parsed audit:audit];
                 }]];
                 [strongSelf presentViewController:warnAlert animated:YES completion:nil];
             } else {
                 [strongSelf commitAuditGeo:parsed audit:audit];
-                UIAlertController *okAlert = [UIAlertController alertControllerWithTitle:@"Auditoría Local: LIMPIA"
+                UIAlertController *okAlert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"IP limpia (%ld/100)", (long)score]
                                                                                  message:report
                                                                           preferredStyle:UIAlertControllerStyleAlert];
                 [okAlert addAction:[UIAlertAction actionWithTitle:@"Listo" style:UIAlertActionStyleDefault handler:nil]];
@@ -2845,8 +2996,8 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 - (void)presentLocalIPHistory {
     NSArray *hist = [self.profile[@"ipHistory"] isKindOfClass:[NSArray class]] ? self.profile[@"ipHistory"] : @[];
     if (hist.count == 0) {
-        UIAlertController *empty = [UIAlertController alertControllerWithTitle:@"Historial Local Vacío"
-                                                                       message:@"Usa \"Auditar Proxy y Sincronizar Región\" para registrar las IPs de esta cuenta."
+        UIAlertController *empty = [UIAlertController alertControllerWithTitle:@"Historial de IPs"
+                                                                       message:@"Usa \"Auditar proxy\" para registrar la IP de esta cuenta."
                                                                 preferredStyle:UIAlertControllerStyleAlert];
         [empty addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [self presentViewController:empty animated:YES completion:nil];
@@ -2856,22 +3007,21 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     for (NSDictionary *h in hist) {
         if (![h isKindOfClass:[NSDictionary class]]) continue;
-        [lines addObject:[NSString stringWithFormat:@"[%@] %@ (%@) • %@ (%@)",
+        [lines addObject:[NSString stringWithFormat:@"[%@] %@ (%@) · %@",
                           h[@"date"] ?: @"-",
                           h[@"ip"] ?: @"-",
                           h[@"cc"] ?: @"-",
-                          h[@"status"] ?: @"-",
-                          h[@"isp"] ?: @"-"]];
+                          h[@"status"] ?: @"-"]];
     }
     NSString *fullLog = [lines componentsJoinedByString:@"\n"];
 
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Historial Local de IPs"
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Historial de IPs"
                                                                 message:fullLog
                                                          preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:@"Copiar Todo" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+    [ac addAction:[UIAlertAction actionWithTitle:@"Copiar" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
         [UIPasteboard generalPasteboard].string = fullLog;
     }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"Limpiar Historial" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+    [ac addAction:[UIAlertAction actionWithTitle:@"Borrar historial" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
         self.profile[@"ipHistory"] = @[];
         [self.parentRoot saveProfile:self.profile forUUID:self.containerUUID killBundle:nil];
         [self.tableView reloadData];
@@ -2884,23 +3034,22 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     triggerHaptic();
 
-    if (indexPath.section == 0) {
-        if (indexPath.row == 1) [self runLocalProxyAuditAndSync];
-        else if (indexPath.row == 2) [self presentManualRegionPicker];
-        else if (indexPath.row == 3) [self presentLocalIPHistory];
+    if (indexPath.section == 0 && indexPath.row == 1) {
+        NSString *cName = self.profile[@"containerName"] ?: @"Default";
+        BOOL hasEdits = [self.parentRoot hasMirroredEditsForContainerName:cName];
+        NSString *msg = hasEdits
+            ? [NSString stringWithFormat:@"Edits \"%@\" clona automáticamente este perfil (región, sensores y arranque).", cName]
+            : [NSString stringWithFormat:@"Crea un contenedor llamado \"%@\" en Edits dentro de Crane y desliza hacia abajo para vincularlo.", cName];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Espejo Edits" message:msg preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
         return;
     }
 
-    if (indexPath.section == 2) {
-        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
-        if (cell.detailTextLabel.text.length > 0) {
-            [UIPasteboard generalPasteboard].string = cell.detailTextLabel.text;
-            UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Copiado"
-                                                                        message:cell.detailTextLabel.text
-                                                                 preferredStyle:UIAlertControllerStyleAlert];
-            [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-            [self presentViewController:ac animated:YES completion:nil];
-        }
+    if (indexPath.section == 1) {
+        if (indexPath.row == 0) [self runLocalProxyAuditAndSync];
+        else if (indexPath.row == 1) [self presentManualRegionPicker];
+        else [self presentLocalIPHistory];
         return;
     }
 
@@ -2915,6 +3064,142 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         } else {
             [self requestSimulatedRebootWithGuard];
         }
+    }
+}
+
+@end
+
+// ============================================================================
+// 4. DIAGNOSTICO (COLISIONES, REINICIOS 24H Y TOAST DE PRUEBA)
+// ============================================================================
+@implementation IGFarmDiagnosticsController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Diagnóstico";
+
+    self.tableView = [[UITableView alloc] initWithFrame:self.view.bounds style:UITableViewStyleInsetGrouped];
+    self.tableView.delegate = self;
+    self.tableView.dataSource = self;
+    self.tableView.rowHeight = 46.0;
+    self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.tableView];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return (section == 0) ? @"VERIFICACIÓN" : @"PRUEBAS";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 1) return @"Apaga el Toast de prueba cuando termines de verificar tus cuentas.";
+    return nil;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return 2;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 1 && indexPath.row == 0) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagSwitch"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"DiagSwitch"];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        }
+        BOOL toastOn = [self.parentRoot.state[@"showDebugBadge"] boolValue];
+        cell.imageView.image = settingsBadgeIcon(@"text.bubble.fill", toastOn ? [UIColor systemTealColor] : [UIColor systemGrayColor]);
+        cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
+        cell.textLabel.text = @"Toast de prueba";
+
+        UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : [[UISwitch alloc] init];
+        [sw removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
+        sw.on = toastOn;
+        [sw addTarget:self action:@selector(toggleToastSwitch:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+        return cell;
+    }
+
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"DiagValue1"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"DiagValue1"];
+    }
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.textLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightRegular];
+    cell.detailTextLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightRegular];
+
+    if (indexPath.section == 0) {
+        if (indexPath.row == 0) {
+            NSArray<NSString *> *conflicts = scanAllContainerIPCollisions(self.parentRoot.state);
+            cell.imageView.image = settingsBadgeIcon(conflicts.count > 0 ? @"exclamationmark.triangle.fill" : @"checkmark.shield.fill",
+                                                     conflicts.count > 0 ? [UIColor systemRedColor] : [UIColor systemGreenColor]);
+            cell.textLabel.text = @"Colisiones de IP";
+            cell.detailTextLabel.textColor = conflicts.count > 0 ? [UIColor systemRedColor] : [UIColor systemGreenColor];
+            cell.detailTextLabel.text = conflicts.count > 0
+                ? [NSString stringWithFormat:@"%lu alerta(s)", (unsigned long)conflicts.count]
+                : @"Ninguna";
+        } else {
+            NSDictionary *guard = [self.parentRoot rebootGuardStatusForUUID:nil];
+            NSUInteger cnt = [guard[@"distinctCount"] unsignedIntegerValue];
+            BOOL atLimit = (cnt >= REBOOT_GUARD_MAX_CONTAINERS);
+            cell.imageView.image = settingsBadgeIcon(@"clock.arrow.circlepath", atLimit ? [UIColor systemOrangeColor] : [UIColor systemTealColor]);
+            cell.textLabel.text = @"Reinicios (24h)";
+            cell.detailTextLabel.textColor = atLimit ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu/%d · %@", (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS, formatPhysicalUptimeSummary()];
+        }
+    } else {
+        cell.imageView.image = settingsBadgeIcon(@"shield.lefthalf.filled", [UIColor systemBlueColor]);
+        cell.textLabel.text = @"Acerca de";
+        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        cell.detailTextLabel.text = @"v2.5.2";
+    }
+    return cell;
+}
+
+- (void)toggleToastSwitch:(UISwitch *)sender {
+    triggerHaptic();
+    [self.parentRoot setShowDebugBadgeEnabled:sender.isOn];
+    [self.tableView reloadData];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    triggerHaptic();
+
+    if (indexPath.section == 0) {
+        if (indexPath.row == 0) {
+            NSArray<NSString *> *conflicts = scanAllContainerIPCollisions(self.parentRoot.state);
+            NSString *title = conflicts.count > 0 ? @"Colisiones de IP" : @"Sin colisiones";
+            NSString *msg = conflicts.count > 0
+                ? [NSString stringWithFormat:@"Cuentas con la misma IP:\n\n%@", [conflicts componentsJoinedByString:@"\n"]]
+                : @"Ninguna cuenta comparte IP exacta con otra.";
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+            [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:ac animated:YES completion:nil];
+        } else {
+            [self.parentRoot presentRebootGuardReportFrom:self];
+        }
+        return;
+    }
+
+    if (indexPath.section == 1 && indexPath.row == 1) {
+        NSString *msg =
+            @"• Crane: Aísla datos, Keychain e IDFV.\n"
+            @"• Choicy: Solo permite Crane e IGFarmShield.\n"
+            @"• Shadowrocket: Proxy SOCKS5h y DNS remoto.\n"
+            @"• IGFarmShield v2.5.2: Coherencia pasiva, piso físico, espejo Edits por nombre y limpieza segura sin cerrar apps.";
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"IGFarmShield v2.5.2" message:msg preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
     }
 }
 
