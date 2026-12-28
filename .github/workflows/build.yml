@@ -3,46 +3,88 @@ name: Build IGFarmShield Rootless
 on:
   push:
     branches: [ "main", "master" ]
+    paths-ignore:
+      - "*.md"
   pull_request:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner de macOS"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-15
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 15
+
+    env:
+      THEOS: ${{ runner.temp }}/theos
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install packaging dependencies
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-        run: |
-          brew list ldid &>/dev/null || brew install ldid
-          brew list xz &>/dev/null || brew install xz
-          brew list dpkg &>/dev/null || brew install dpkg
+      - name: Cache Theos and iOS 16.5 SDK
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.THEOS }}
+          key: theos-ios16.5-sdk-${{ runner.os }}-${{ runner.arch }}-v1
 
       - name: Setup Theos and iOS 16.5 SDK
+        if: steps.cache-theos.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          export THEOS="$RUNNER_TEMP/theos"
-          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
-          git clone --recursive --depth=1 https://github.com/theos/theos.git "$THEOS"
+          set -euo pipefail
+          rm -rf "$THEOS"
+          git clone --recursive --depth=1 --shallow-submodules https://github.com/theos/theos.git "$THEOS"
           mkdir -p "$THEOS/sdks"
           gh release download --repo theos/sdks --pattern "iPhoneOS16.5.sdk.tar.xz" --dir "$RUNNER_TEMP"
           tar -xf "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz" -C "$THEOS/sdks"
           rm -f "$RUNNER_TEMP/iPhoneOS16.5.sdk.tar.xz"
 
+      - name: Install packaging dependencies
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_ENV_HINTS: 1
+        run: |
+          set -euo pipefail
+          MISSING=()
+          command -v ldid &>/dev/null || MISSING+=(ldid)
+          command -v xz &>/dev/null || MISSING+=(xz)
+          command -v dpkg-deb &>/dev/null || MISSING+=(dpkg)
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            brew install "${MISSING[@]}"
+          fi
+
       - name: Normalize line endings and build package
         run: |
-          find . -type f \( -name "Makefile" -o -name "control" -o -name "*.plist" -o -name "*.x" -o -name "*.m" \) -exec perl -pi -e 's/\r\n/\n/g; s/\xc2\xa0/ /g' {} +
-          make clean
+          set -euo pipefail
+          find . -type f \( -name "Makefile" -o -name "control" -o -name "*.plist" -o -name "*.x" -o -name "*.m" \) \
+            -exec perl -pi -e 's/\r\n/\n/g; s/\xc2\xa0/ /g' {} +
+          rm -rf .theos packages
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless THEOS_PACKAGE_COMPRESSION=xz
+          ls -lh packages/*.deb
 
       - name: Upload compiled DEB artifact
         uses: actions/upload-artifact@v4
         with:
           name: IGFarmShield-rootless-deb
           path: packages/*.deb
+          retention-days: 14
           if-no-files-found: error
