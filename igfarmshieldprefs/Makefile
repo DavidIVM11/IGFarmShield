@@ -8,7 +8,7 @@ include $(THEOS)/makefiles/common.mk
 BUNDLE_NAME = IGFarmShieldPrefs
 
 IGFarmShieldPrefs_FILES = IGFarmRootListController.m
-IGFarmShieldPrefs_FRAMEWORKS = UIKit Foundation CoreFoundation CoreGraphics QuartzCore AVFoundation
+IGFarmShieldPrefs_FRAMEWORKS = UIKit Foundation CoreFoundation CoreGraphics QuartzCore
 IGFarmShieldPrefs_INSTALL_PATH = /Library/PreferenceBundles
 IGFarmShieldPrefs_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable -Wno-unused-function -Wno-error
 
