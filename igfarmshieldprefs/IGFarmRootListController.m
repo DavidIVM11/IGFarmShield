@@ -3,6 +3,8 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <sys/types.h>
+#import <sys/time.h>
+#import <sys/sysctl.h>
 #import <sys/socket.h>
 #import <sys/wait.h>
 #import <netinet/in.h>
@@ -29,8 +31,10 @@ extern char **environ;
 #define BUNDLE_ID_INSTAGRAM @"com.burbn.instagram"
 #define BUNDLE_ID_EDITS @"com.burbn.basel"
 #define BUNDLE_ID_REDDIT @"com.reddit.Reddit"
-#define CURRENT_SCHEMA_VERSION 41
+#define CURRENT_SCHEMA_VERSION 42
 #define MAX_IP_HISTORY_ITEMS 10
+#define REBOOT_GUARD_WINDOW_SEC 86400LL
+#define REBOOT_GUARD_MAX_CONTAINERS 3
 
 // ============================================================================
 // UTILIDADES VISUALES Y DE SISTEMA
@@ -131,6 +135,43 @@ static uint64_t randomSeedPrefs64(NSString *input) {
     return hash ^ r;
 }
 
+// ============================================================================
+// PISO FISICO REAL DEL KERNEL Y GUARDIAN DE REINICIOS (24H)
+// ============================================================================
+static long long readRealKernelBootSecPrefs(void) {
+    int mib[2] = {CTL_KERN, KERN_BOOTTIME};
+    struct timeval realBoot = {0, 0};
+    size_t sz = sizeof(realBoot);
+    if (sysctl(mib, 2, &realBoot, &sz, NULL, 0) == 0 && realBoot.tv_sec > 1577836800LL) {
+        return (long long)realBoot.tv_sec;
+    }
+    return 0;
+}
+
+static NSString *formatDurationShort(long long diffSec) {
+    if (diffSec < 60LL) return @"<1m";
+    long long days = diffSec / 86400LL;
+    long long hours = (diffSec % 86400LL) / 3600LL;
+    long long mins = (diffSec % 3600LL) / 60LL;
+    if (days > 0) {
+        return [NSString stringWithFormat:@"%lldd %lldh %lldm", days, hours, mins];
+    }
+    if (hours > 0) {
+        return [NSString stringWithFormat:@"%lldh %lldm", hours, mins];
+    }
+    return [NSString stringWithFormat:@"%lldm", mins];
+}
+
+static NSString *formatPhysicalUptimeSummary(void) {
+    long long realBoot = readRealKernelBootSecPrefs();
+    time_t nowEpoch = time(NULL);
+    if (realBoot <= 0 || realBoot >= (long long)nowEpoch) {
+        return @"Desconocido";
+    }
+    return formatDurationShort((long long)nowEpoch - realBoot);
+}
+
+// Ancla siempre el arranque simulado POR DETRAS del arranque fisico real del iPhone
 static void assignSpoofedBootTimeToProfile(NSMutableDictionary *prof, BOOL recentReboot) {
     if (!prof) return;
     NSString *bootUUID = prof[@"bootSessionUUID"] ?: [[NSUUID UUID] UUIDString];
@@ -138,11 +179,16 @@ static void assignSpoofedBootTimeToProfile(NSMutableDictionary *prof, BOOL recen
 
     uint64_t bSeed = randomSeedPrefs64(bootUUID);
     time_t nowEpoch = time(NULL);
+    long long realBootSec = readRealKernelBootSecPrefs();
+    long long anchorBase = (realBootSec > 0 && realBootSec < (long long)nowEpoch)
+        ? realBootSec
+        : (long long)nowEpoch;
+
     long long offsetSec = recentReboot
-        ? (1800LL + (long long)(bSeed % 9000ULL))
+        ? (1800LL + (long long)(bSeed % 14400ULL))
         : (21600LL + (long long)(bSeed % 669600ULL));
 
-    long long bootSec = (long long)nowEpoch - offsetSec;
+    long long bootSec = anchorBase - offsetSec;
     int bootUsec = (int)((bSeed >> 12) % 999999ULL);
 
     prof[@"spoofedBootEpoch"] = @(bootSec);
@@ -154,23 +200,99 @@ static NSString *formatBootUptimeSummary(NSDictionary *prof) {
     if (!prof) return @"N/A";
     long long bootSec = [prof[@"spoofedBootEpoch"] longLongValue];
     time_t nowEpoch = time(NULL);
-    if (bootSec <= 0 || bootSec >= nowEpoch) {
+    if (bootSec <= 0 || bootSec >= (long long)nowEpoch) {
         return @"Se sincroniza al abrir la app";
     }
     long long diff = (long long)nowEpoch - bootSec;
-    long long days = diff / 86400LL;
-    long long hours = (diff % 86400LL) / 3600LL;
-    long long mins = (diff % 3600LL) / 60LL;
 
     NSDate *bootDate = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)bootSec];
     NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
     fmt.dateFormat = @"yyyy-MM-dd HH:mm";
     NSString *dateStr = [fmt stringFromDate:bootDate];
 
-    if (days > 0) {
-        return [NSString stringWithFormat:@"%lldd %lldh %lldm (%@)", days, hours, mins, dateStr];
+    return [NSString stringWithFormat:@"%@ (%@)", formatDurationShort(diff), dateStr];
+}
+
+static NSMutableArray<NSDictionary *> *prunedRebootGuardEvents24h(NSDictionary *stateDict) {
+    NSMutableArray<NSDictionary *> *clean = [NSMutableArray array];
+    NSArray *raw = [stateDict[@"rebootGuardLog"] isKindOfClass:[NSArray class]] ? stateDict[@"rebootGuardLog"] : @[];
+    long long nowEpoch = (long long)time(NULL);
+
+    for (id item in raw) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *ev = (NSDictionary *)item;
+        NSString *u = [ev[@"uuid"] isKindOfClass:[NSString class]] ? ev[@"uuid"] : @"";
+        long long ts = [ev[@"ts"] longLongValue];
+        if (u.length == 0 || ts <= 0) continue;
+        if ((nowEpoch - ts) >= 0 && (nowEpoch - ts) <= REBOOT_GUARD_WINDOW_SEC) {
+            [clean addObject:ev];
+        }
     }
-    return [NSString stringWithFormat:@"%lldh %lldm (%@)", hours, mins, dateStr];
+    return clean;
+}
+
+static NSDictionary *evaluateRebootGuard24h(NSDictionary *stateDict, NSString *targetUUID) {
+    NSArray<NSDictionary *> *events = prunedRebootGuardEvents24h(stateDict);
+    long long nowEpoch = (long long)time(NULL);
+
+    NSMutableDictionary<NSString *, NSDictionary *> *latestByUUID = [NSMutableDictionary dictionary];
+    for (NSDictionary *ev in events) {
+        NSString *u = ev[@"uuid"];
+        NSDictionary *prev = latestByUUID[u];
+        if (!prev || [ev[@"ts"] longLongValue] > [prev[@"ts"] longLongValue]) {
+            latestByUUID[u] = ev;
+        }
+    }
+
+    NSUInteger otherDistinct = 0;
+    BOOL targetAlreadyInWindow = NO;
+    NSMutableArray<NSDictionary *> *sorted = [[latestByUUID allValues] mutableCopy];
+    [sorted sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        long long ta = [a[@"ts"] longLongValue];
+        long long tb = [b[@"ts"] longLongValue];
+        if (ta > tb) return NSOrderedAscending;
+        if (ta < tb) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+
+    NSMutableArray<NSString *> *summaryLines = [NSMutableArray array];
+    for (NSDictionary *ev in sorted) {
+        NSString *u = ev[@"uuid"] ?: @"";
+        if (targetUUID.length > 0 && [u isEqualToString:targetUUID]) {
+            targetAlreadyInWindow = YES;
+        } else {
+            otherDistinct++;
+        }
+        NSString *name = [ev[@"name"] isKindOfClass:[NSString class]] ? ev[@"name"] : u;
+        NSString *app = [ev[@"bundleID"] isEqualToString:BUNDLE_ID_INSTAGRAM] ? @"IG" : @"Reddit";
+        long long ago = MAX(0LL, nowEpoch - [ev[@"ts"] longLongValue]);
+        [summaryLines addObject:[NSString stringWithFormat:@"• %@ (%@) — hace %@", name, app, formatDurationShort(ago)]];
+    }
+
+    BOOL wouldExceed = (!targetAlreadyInWindow && otherDistinct >= REBOOT_GUARD_MAX_CONTAINERS);
+    return @{
+        @"distinctCount": @(latestByUUID.count),
+        @"otherDistinctCount": @(otherDistinct),
+        @"targetAlreadyCounted": @(targetAlreadyInWindow),
+        @"wouldExceedLimit": @(wouldExceed),
+        @"summaryLines": summaryLines
+    };
+}
+
+static void recordRebootGuardEvent(NSMutableDictionary *stateDict, NSString *uuid, NSString *name, NSString *bundleID) {
+    if (!stateDict || uuid.length == 0) return;
+    NSMutableArray<NSDictionary *> *events = prunedRebootGuardEvents24h(stateDict);
+    NSDictionary *entry = @{
+        @"uuid": uuid,
+        @"name": (name.length > 0 ? name : uuid),
+        @"bundleID": (bundleID.length > 0 ? bundleID : BUNDLE_ID_INSTAGRAM),
+        @"ts": @((long long)time(NULL))
+    };
+    [events insertObject:entry atIndex:0];
+    while (events.count > 40) {
+        [events removeLastObject];
+    }
+    stateDict[@"rebootGuardLog"] = events;
 }
 
 static NSString *localeForCountryCode(NSString *ccRaw) {
@@ -736,7 +858,8 @@ static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
     if (isNew) {
         uint64_t seed = randomSeedPrefs64(uuid);
         NSString *newBootUUID = [[NSUUID UUID] UUIDString];
-        BOOL wasEnabled = (profile && profile[@"enabled"] != nil) ? [profile[@"enabled"] boolValue] : YES;
+        // Fail-Closed: los contenedores nuevos arrancan en pausa hasta auditar y encender
+        BOOL wasEnabled = (profile && profile[@"enabled"] != nil) ? [profile[@"enabled"] boolValue] : NO;
 
         profile = [@{
             @"schemaVersion": @(CURRENT_SCHEMA_VERSION),
@@ -778,10 +901,20 @@ static NSMutableDictionary *buildOrMergeProfile(NSMutableDictionary *stateDict,
         if (![profile[@"ipHistory"] isKindOfClass:[NSArray class]]) profile[@"ipHistory"] = @[];
     }
 
+    // Validar que el boottime respete siempre el Piso Fisico Real del iPhone
     long long savedBootSec = [profile[@"spoofedBootEpoch"] longLongValue];
     NSString *savedBootRef = profile[@"lastBootUUIDForTime"] ?: @"";
     time_t nowEpoch = time(NULL);
-    if (savedBootSec <= 0 || savedBootSec >= (nowEpoch - 600) || (nowEpoch - savedBootSec) > (30 * 86400) ||
+    long long realBootSec = readRealKernelBootSecPrefs();
+    long long realUptimeWall = (realBootSec > 0 && realBootSec < (long long)nowEpoch) ? ((long long)nowEpoch - realBootSec) : 0;
+    long long maxAllowedBootSec = (realBootSec > 0 && realBootSec < (long long)nowEpoch)
+        ? (realBootSec - 600LL)
+        : ((long long)nowEpoch - 600LL);
+    long long maxHistorySpan = (realUptimeWall > 0) ? (realUptimeWall + (30LL * 86400LL)) : (30LL * 86400LL);
+
+    if (savedBootSec <= 0 ||
+        savedBootSec > maxAllowedBootSec ||
+        ((long long)nowEpoch - savedBootSec) > maxHistorySpan ||
         ![savedBootRef isEqualToString:(profile[@"bootSessionUUID"] ?: @"")]) {
         assignSpoofedBootTimeToProfile(profile, NO);
     }
@@ -912,6 +1045,9 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 - (NSMutableDictionary *)profileForUUID:(NSString *)uuid;
 - (void)saveProfile:(NSMutableDictionary *)profile forUUID:(NSString *)uuid killBundle:(NSString *)bundleID;
 - (void)setContainer:(NSString *)targetUUID enabled:(BOOL)enabled inBundle:(NSString *)bundleID;
+- (NSDictionary *)rebootGuardStatusForUUID:(NSString *)uuid;
+- (void)recordSimulatedRebootForProfile:(NSDictionary *)profile;
+- (void)clearRebootGuardLog;
 @end
 
 @interface IGFarmAppContainersController : UIViewController <UITableViewDelegate, UITableViewDataSource>
@@ -975,6 +1111,9 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     if (!self.state[@"showDebugBadge"]) self.state[@"showDebugBadge"] = @NO;
     if (![self.state[@"containersByUUID"] isKindOfClass:[NSDictionary class]]) {
         self.state[@"containersByUUID"] = [NSMutableDictionary dictionary];
+    }
+    if (![self.state[@"rebootGuardLog"] isKindOfClass:[NSArray class]]) {
+        self.state[@"rebootGuardLog"] = @[];
     }
     self.state[@"schemaVersion"] = @(CURRENT_SCHEMA_VERSION);
 
@@ -1047,6 +1186,25 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     return count;
 }
 
+- (NSDictionary *)rebootGuardStatusForUUID:(NSString *)uuid {
+    return evaluateRebootGuard24h(self.state, uuid);
+}
+
+- (void)recordSimulatedRebootForProfile:(NSDictionary *)profile {
+    if (![profile isKindOfClass:[NSDictionary class]]) return;
+    NSString *uuid = [profile[@"containerUUID"] isKindOfClass:[NSString class]] ? profile[@"containerUUID"] : @"";
+    NSString *name = [profile[@"containerName"] isKindOfClass:[NSString class]] ? profile[@"containerName"] : uuid;
+    NSString *bID = [profile[@"bundleID"] isKindOfClass:[NSString class]] ? profile[@"bundleID"] : BUNDLE_ID_INSTAGRAM;
+    recordRebootGuardEvent(self.state, uuid, name, bID);
+    writeGlobalStateSafely(self.state);
+}
+
+- (void)clearRebootGuardLog {
+    self.state[@"rebootGuardLog"] = @[];
+    writeGlobalStateSafely(self.state);
+    [self.tableView reloadData];
+}
+
 - (UIView *)buildHeaderBannerView {
     CGFloat width = self.tableView.bounds.size.width > 0 ? self.tableView.bounds.size.width : [UIScreen mainScreen].bounds.size.width;
     UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, width, 108)];
@@ -1084,7 +1242,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     subLbl.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     subLbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightRegular];
     subLbl.textColor = [UIColor secondaryLabelColor];
-    subLbl.text = @"v2.5.0 • Blindaje Pasivo + Espejo Edits";
+    subLbl.text = @"v2.5.1 • Blindaje Pasivo + Piso Físico";
     [card addSubview:subLbl];
 
     UILabel *pill = [[UILabel alloc] initWithFrame:CGRectMake(78, 57, card.bounds.size.width - 92, 18)];
@@ -1130,6 +1288,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         }
     }
     workingState[@"containersByUUID"] = workingByUUID;
+    workingState[@"rebootGuardLog"] = prunedRebootGuardEvents24h(workingState);
 
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1594,13 +1753,13 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == 0) return @"CONTROL GENERAL";
     if (section == 1) return @"CONTENEDORES DE CRANE";
-    if (section == 2) return @"AUDITORÍA LOCAL Y ESPEJO";
+    if (section == 2) return @"AUDITORÍA LOCAL Y SEGURIDAD";
     return @"HIGIENE RÁPIDA";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 2) {
-        return @"Para vincular Edits, crea en Crane un contenedor para Edits con el mismo nombre exacto que en Instagram y activa Choicy (Allow: Crane + IGFarmShield) en ambas apps.";
+        return @"Los contenedores nuevos arrancan en pausa (Fail-Closed) hasta auditar su proxy y activarlos. El Piso Físico evita contradicciones con CACurrentMediaTime().";
     }
     if (section == 3) {
         return @"Limpia el portapapeles y cierra los procesos antes de cambiar de cuenta o rotar el proxy. No modifica cachés internas ni cierra sesiones.";
@@ -1611,7 +1770,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 3;
     if (section == 1) return 2;
-    if (section == 2) return 4;
+    if (section == 2) return 5;
     return 1;
 }
 
@@ -1744,6 +1903,17 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             cell.detailTextLabel.text = conflicts.count > 0
                 ? [NSString stringWithFormat:@"%lu IP(s) repetidas entre contenedores — Toca para ver", (unsigned long)conflicts.count]
                 : @"Sin IPs repetidas entre contenedores auditados";
+        } else if (indexPath.row == 3) {
+            NSDictionary *guard = [self rebootGuardStatusForUUID:nil];
+            NSUInteger cnt = [guard[@"distinctCount"] unsignedIntegerValue];
+            BOOL atLimit = (cnt >= REBOOT_GUARD_MAX_CONTAINERS);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.imageView.image = settingsBadgeIcon(@"clock.arrow.circlepath",
+                                                     atLimit ? [UIColor systemOrangeColor] : [UIColor systemTealColor]);
+            cell.textLabel.text = @"Guardián de Reinicios (24h)";
+            cell.detailTextLabel.textColor = atLimit ? [UIColor systemOrangeColor] : [UIColor secondaryLabelColor];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu/%d contenedores hoy • Uptime físico: %@",
+                                         (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS, formatPhysicalUptimeSummary()];
         } else {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.imageView.image = settingsBadgeIcon(@"shield.lefthalf.filled", [UIColor systemBlueColor]);
@@ -1842,6 +2012,35 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
     [self presentViewController:ac animated:YES completion:nil];
 }
 
+- (void)presentRebootGuardReport {
+    NSDictionary *guard = [self rebootGuardStatusForUUID:nil];
+    NSUInteger cnt = [guard[@"distinctCount"] unsignedIntegerValue];
+    NSArray<NSString *> *lines = [guard[@"summaryLines"] isKindOfClass:[NSArray class]] ? guard[@"summaryLines"] : @[];
+
+    NSMutableString *msg = [NSMutableString stringWithFormat:
+        @"• Uptime físico real del iPhone: %@\n"
+        @"• Piso Físico Real: ACTIVO (el arranque simulado nunca es más reciente que el arranque real)\n"
+        @"• Reinicios simulados en 24h: %lu/%d contenedores\n\n",
+        formatPhysicalUptimeSummary(), (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS];
+
+    if (lines.count > 0) {
+        [msg appendFormat:@"Contenedores rotados en las últimas 24h:\n%@", [lines componentsJoinedByString:@"\n"]];
+    } else {
+        [msg appendString:@"No hay reinicios simulados registrados en las últimas 24 horas."];
+    }
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Guardián de Reinicios (24h)"
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    if (lines.count > 0) {
+        [ac addAction:[UIAlertAction actionWithTitle:@"Reiniciar Contador" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+            [self clearRebootGuardLog];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
 - (void)performSafeClipboardAndAppClose {
     NSUInteger itemsCount = [UIPasteboard generalPasteboard].items.count;
     [UIPasteboard generalPasteboard].items = @[];
@@ -1898,12 +2097,14 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleDefault handler:nil]];
             [self presentViewController:ac animated:YES completion:nil];
         } else if (indexPath.row == 3) {
+            [self presentRebootGuardReport];
+        } else if (indexPath.row == 4) {
             NSString *msg =
                 @"Cada capa cumple un rol sin pisarse:\n\n"
                 @"1. Crane: Aísla datos, Keychain e IDFV por contenedor en Instagram, Edits y Reddit.\n\n"
                 @"2. Choicy: Bloquea tweaks innecesarios (Allow: únicamente Crane e IGFarmShield).\n\n"
                 @"3. Shadowrocket: Gestiona el túnel VPN/Proxy y el enrutamiento real de red.\n\n"
-                @"4. IGFarmShield v2.5: Mantiene coherencia C/CF/ObjC en BootSessionUUID, boottime/uptime, hostname, zona horaria, idioma y sensores, replicando en espejo cada cuenta de Instagram hacia su contenedor homónimo de Edits.";
+                @"4. IGFarmShield v2.5.1: Coherencia C/CF/ObjC + NSUserDefaults en idioma/zona horaria, Piso Físico Real en boottime/uptime, Guardián de Reinicios (3/24h), pasteboard dinámico por delta, arranque Fail-Closed y espejo Instagram ↔ Edits.";
             UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Arquitectura de Blindaje" message:msg preferredStyle:UIAlertControllerStyleAlert];
             [ac addAction:[UIAlertAction actionWithTitle:@"Entendido" style:UIAlertActionStyleDefault handler:nil]];
             [self presentViewController:ac animated:YES completion:nil];
@@ -1984,8 +2185,8 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 1) {
         return [self.bundleID isEqualToString:BUNDLE_ID_INSTAGRAM]
-            ? @"Los cambios que hagas en cada cuenta se replican automáticamente a su contenedor homónimo de Edits. Crea o borra contenedores desde Crane y desliza hacia abajo para actualizar."
-            : @"Para crear o borrar contenedores físicamente hazlo desde Crane y desliza hacia abajo aquí para actualizar la lista.";
+            ? @"Los contenedores nuevos arrancan en pausa (Fail-Closed). Audita el proxy y enciéndelos aquí; los cambios se replican en espejo a su homónimo de Edits."
+            : @"Los contenedores nuevos arrancan en pausa (Fail-Closed). Para crear o borrar contenedores físicamente hazlo desde Crane y desliza hacia abajo para actualizar.";
     }
     return nil;
 }
@@ -2109,7 +2310,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 
 - (void)toggleContainerSwitch:(UISwitch *)sender {
     triggerHaptic();
-    if (sender.tag < 0 || sender.tag >= self.containers.count) return;
+    if (sender.tag < 0 || sender.tag >= (NSInteger)self.containers.count) return;
     NSDictionary *target = self.containers[sender.tag];
     NSString *targetUUID = target[@"containerUUID"];
     [self.parentRoot setContainer:targetUUID enabled:sender.isOn inBundle:self.bundleID];
@@ -2119,7 +2320,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (indexPath.section != 1 || indexPath.row >= self.containers.count) return;
+    if (indexPath.section != 1 || indexPath.row >= (NSInteger)self.containers.count) return;
 
     triggerHaptic();
     NSDictionary *prof = self.containers[indexPath.row];
@@ -2134,7 +2335,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 @end
 
 // ============================================================================
-// 3. DETALLE Y PERFIL DEL CONTENEDOR (AUDITORIA LOCAL + ESPEJO EDITS)
+// 3. DETALLE Y PERFIL DEL CONTENEDOR (AUDITORIA LOCAL + GUARDIAN 24H)
 // ============================================================================
 @implementation IGFarmContainerDetailController
 
@@ -2165,6 +2366,59 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
 - (void)saveAndRestartApp {
     [self.parentRoot saveProfile:self.profile forUUID:self.containerUUID killBundle:self.bundleID];
     [self.tableView reloadData];
+}
+
+- (void)executeSimulatedRebootNow {
+    self.profile[@"bootSessionUUID"] = [[NSUUID UUID] UUIDString];
+    assignSpoofedBootTimeToProfile(self.profile, YES);
+    [self.parentRoot recordSimulatedRebootForProfile:self.profile];
+    [self saveAndRestartApp];
+
+    NSDictionary *updatedGuard = [self.parentRoot rebootGuardStatusForUUID:self.containerUUID];
+    NSUInteger cnt = [updatedGuard[@"distinctCount"] unsignedIntegerValue];
+    NSString *msg = [NSString stringWithFormat:
+        @"• Nuevo BootUUID aplicado.\n"
+        @"• Encendido simulado: %@\n"
+        @"• Piso físico real: %@\n"
+        @"• Guardián 24h: %lu/%d contenedores rotados.",
+        formatBootUptimeSummary(self.profile),
+        formatPhysicalUptimeSummary(),
+        (unsigned long)cnt,
+        REBOOT_GUARD_MAX_CONTAINERS];
+    UIAlertController *done = [UIAlertController alertControllerWithTitle:@"Reinicio Simulado (Piso Seguro)"
+                                                                  message:msg
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    [done addAction:[UIAlertAction actionWithTitle:@"Listo" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:done animated:YES completion:nil];
+}
+
+- (void)requestSimulatedRebootWithGuard {
+    NSDictionary *guard = [self.parentRoot rebootGuardStatusForUUID:self.containerUUID];
+    BOOL wouldExceed = [guard[@"wouldExceedLimit"] boolValue];
+    NSUInteger distinctCount = [guard[@"distinctCount"] unsignedIntegerValue];
+    NSArray<NSString *> *summaryLines = [guard[@"summaryLines"] isKindOfClass:[NSArray class]] ? guard[@"summaryLines"] : @[];
+
+    if (wouldExceed) {
+        NSString *listStr = summaryLines.count > 0 ? [summaryLines componentsJoinedByString:@"\n"] : @"• (Sin detalle)";
+        NSString *msg = [NSString stringWithFormat:
+            @"Ya rotaste el arranque en %lu contenedores distintos en las últimas 24h:\n\n%@\n\n"
+            @"Uptime físico real del iPhone: %@.\n"
+            @"Rotar demasiadas cuentas seguidas puede generar un patrón anómalo. "
+            @"El Piso Físico Real evita contradicciones de reloj, pero conviene espaciar esta acción.",
+            (unsigned long)distinctCount, listStr, formatPhysicalUptimeSummary()];
+
+        UIAlertController *warn = [UIAlertController alertControllerWithTitle:@"Límite Preventivo (3/24h)"
+                                                                      message:msg
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [warn addAction:[UIAlertAction actionWithTitle:@"Cancelar (Recomendado)" style:UIAlertActionStyleCancel handler:nil]];
+        [warn addAction:[UIAlertAction actionWithTitle:@"Rotar de Todos Modos" style:UIAlertActionStyleDestructive handler:^(UIAlertAction * _Nonnull action) {
+            [self executeSimulatedRebootNow];
+        }]];
+        [self presentViewController:warn animated:YES completion:nil];
+        return;
+    }
+
+    [self executeSimulatedRebootNow];
 }
 
 #pragma mark - UITableViewDataSource
@@ -2209,7 +2463,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         cell.textLabel.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightSemibold];
         cell.textLabel.text = @"Proteger esta Cuenta";
         cell.detailTextLabel.textColor = contOn ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
-        cell.detailTextLabel.text = contOn ? @"Activo • Aplicando perfil pasivo al contenedor." : @"En pausa • Usando valores nativos del sistema.";
+        cell.detailTextLabel.text = contOn ? @"Activo • Aplicando perfil pasivo al contenedor." : @"En pausa (Fail-Closed) • Audita el proxy antes de activar.";
 
         UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : [[UISwitch alloc] init];
         [sw removeTarget:nil action:NULL forControlEvents:UIControlEventAllEvents];
@@ -2269,15 +2523,15 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         NSArray *icons = @[@"cpu", @"globe", @"battery.100", @"eye.slash.fill"];
         NSArray *colors = @[[UIColor systemPurpleColor], [UIColor systemTealColor], [UIColor systemGreenColor], [UIColor systemIndigoColor]];
         NSArray *titles = @[
-            @"Arranque y Hostname (C + ObjC)",
+            @"Arranque y Hostname (Piso Físico)",
             @"Zona Horaria e Idioma (C + CF + ObjC)",
             @"Batería y Sensores Orgánicos",
             @"Higiene de Entorno"
         ];
         NSArray *subtitles = @[
-            @"Alinea BootSessionUUID, boottime, uptime y hostname en sysctl y NSProcessInfo.",
-            @"Sincroniza TZ POSIX, CFTimeZone/NSTimeZone y CFLocale/NSLocale con tu región.",
-            @"Aísla batería (respetando monitoring flag), volumen, brillo y pasteboardCount.",
+            @"Alinea BootSessionUUID, boottime, uptime y hostname respetando el arranque físico real.",
+            @"Sincroniza TZ POSIX, CFTimeZone/NSTimeZone, CFLocale/NSLocale y NSUserDefaults.",
+            @"Aísla batería (monitoring flag), volumen, brillo y pasteboardCount dinámico por delta.",
             @"Limpia variables DYLD/CRANE de NSProcessInfo y oculta el archivo local del tweak."
         ];
         NSArray *keys = @[@"spoofIDs", @"spoofLocation", @"spoofHardware", @"spoofSecurity"];
@@ -2330,9 +2584,9 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             cell.textLabel.text = @"Arranque y Hostname";
             cell.detailTextLabel.textColor = on ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
             cell.detailTextLabel.text = on
-                ? [NSString stringWithFormat:@"BootUUID:  %@\nEncendido: %@\nHostname:  iPhone / iPhone.local",
-                   self.profile[@"bootSessionUUID"], formatBootUptimeSummary(self.profile)]
-                : @"En pausa (valores nativos del sistema)";
+                ? [NSString stringWithFormat:@"BootUUID:  %@\nEncendido: %@\nFísico:    %@ (piso seguro)\nHostname:  iPhone / iPhone.local",
+                   self.profile[@"bootSessionUUID"], formatBootUptimeSummary(self.profile), formatPhysicalUptimeSummary()]
+                : [NSString stringWithFormat:@"En pausa (uptime real: %@)", formatPhysicalUptimeSummary()];
         } else if (indexPath.row == 2) {
             BOOL on = [self isModOn:@"spoofLocation"];
             cell.textLabel.text = @"Región y Última Auditoría";
@@ -2354,7 +2608,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             cell.textLabel.text = @"Sensores Base";
             cell.detailTextLabel.textColor = on ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
             cell.detailTextLabel.text = on
-                ? [NSString stringWithFormat:@"Batería: %d%% • Volumen: %d%%\nBrillo:  %d%% • Pasteboard: %ld", bat, vol, bri, (long)pb]
+                ? [NSString stringWithFormat:@"Batería: %d%% • Volumen: %d%%\nBrillo:  %d%% • Pasteboard base: %ld (+delta)", bat, vol, bri, (long)pb]
                 : @"En pausa (sensores reales del equipo)";
         }
         return cell;
@@ -2375,10 +2629,15 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
         cell.textLabel.text = @"Variar Batería y Sensores";
         cell.detailTextLabel.text = @"Genera nuevos valores base sin tocar BootUUID ni región.";
     } else {
-        cell.imageView.image = settingsBadgeIcon(@"arrow.clockwise.circle.fill", [UIColor systemOrangeColor]);
-        cell.textLabel.textColor = [UIColor systemOrangeColor];
+        NSDictionary *guard = [self.parentRoot rebootGuardStatusForUUID:self.containerUUID];
+        NSUInteger cnt = [guard[@"distinctCount"] unsignedIntegerValue];
+        BOOL warnLimit = [guard[@"wouldExceedLimit"] boolValue];
+        cell.imageView.image = settingsBadgeIcon(@"arrow.clockwise.circle.fill", warnLimit ? [UIColor systemRedColor] : [UIColor systemOrangeColor]);
+        cell.textLabel.textColor = warnLimit ? [UIColor systemRedColor] : [UIColor systemOrangeColor];
         cell.textLabel.text = @"Simular Reinicio del Teléfono";
-        cell.detailTextLabel.text = @"Rota BootSessionUUID y recalcula el tiempo de encendido.";
+        cell.detailTextLabel.text = warnLimit
+            ? [NSString stringWithFormat:@"Límite preventivo alcanzado (%lu/%d en 24h) — Pedirá confirmación", (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS]
+            : [NSString stringWithFormat:@"Rota BootUUID respetando piso físico • Guardián 24h: %lu/%d", (unsigned long)cnt, REBOOT_GUARD_MAX_CONTAINERS];
     }
     return cell;
 }
@@ -2558,6 +2817,9 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             if (warnings.count > 0) {
                 [report appendFormat:@"\n\nAlertas detectadas:\n• %@", [warnings componentsJoinedByString:@"\n• "]];
             }
+            if (![strongSelf.profile[@"enabled"] boolValue]) {
+                [report appendString:@"\n\nNota: esta cuenta sigue en pausa (Fail-Closed). Activa \"Proteger esta Cuenta\" cuando estés listo."];
+            }
 
             if (score < 80) {
                 UIAlertController *warnAlert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"Auditoría Local: %@", status]
@@ -2651,9 +2913,7 @@ static void fetchLiveGeoFromHTTPS(NSArray<NSString *> *urls, NSUInteger index, v
             self.profile[@"pasteboardCount"] = @(4 + (seed % 95));
             [self saveAndRestartApp];
         } else {
-            self.profile[@"bootSessionUUID"] = [[NSUUID UUID] UUIDString];
-            assignSpoofedBootTimeToProfile(self.profile, YES);
-            [self saveAndRestartApp];
+            [self requestSimulatedRebootWithGuard];
         }
     }
 }
