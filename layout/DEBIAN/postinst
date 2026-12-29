@@ -1,9 +1,9 @@
 #!/var/jb/bin/sh
-set -e
+# IGFarmShield v2.5.4
 
 MIRROR_DIR="/var/jb/Library/Application Support/IGFarmShield"
-mkdir -p "$MIRROR_DIR"
-chown -R mobile:mobile "$MIRROR_DIR"
-chmod 755 "$MIRROR_DIR"
+mkdir -p "$MIRROR_DIR" 2>/dev/null || true
+chown -R mobile:mobile "$MIRROR_DIR" 2>/dev/null || true
+chmod 755 "$MIRROR_DIR" 2>/dev/null || true
 
 exit 0
