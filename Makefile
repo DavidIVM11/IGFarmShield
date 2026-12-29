@@ -16,6 +16,3 @@ include $(THEOS_MAKE_PATH)/tweak.mk
 
 SUBPROJECTS += igfarmshieldprefs
 include $(THEOS_MAKE_PATH)/aggregate.mk
-
-after-stage::
-	@chmod 755 $(THEOS_STAGING_DIR)/DEBIAN/postinst 2>/dev/null || true
