@@ -77,6 +77,7 @@ static BOOL s_toastShownThisSession = NO;
 static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_gethostname)(char *, size_t) = NULL;
+static char *(*orig_getenv)(const char *) = NULL;
 static CFTimeZoneRef (*orig_CFTimeZoneCopySystem)(void) = NULL;
 static CFTimeZoneRef (*orig_CFTimeZoneCopyDefault)(void) = NULL;
 static CFLocaleRef (*orig_CFLocaleCopyCurrent)(void) = NULL;
@@ -92,6 +93,19 @@ static inline void ensureProfileReadyInline(void) {
     if (__builtin_expect(!isProfileReadyAcquire(), 0) && !s_inInternalCall) {
         ensureProfileLoaded();
     }
+}
+
+static inline const char *readEnvUnfiltered(const char *name) {
+    if (!name) return NULL;
+    return orig_getenv ? orig_getenv(name) : getenv(name);
+}
+
+static inline BOOL isSensitiveEnvVarName(const char *name) {
+    if (!name) return NO;
+    return (strcmp(name, "DYLD_INSERT_LIBRARIES") == 0 ||
+            strcmp(name, "_MSSafeMode") == 0 ||
+            strcmp(name, "_SafeMode") == 0 ||
+            strncmp(name, "CRANE_", 6) == 0);
 }
 
 static float clampFloat(float val, float minVal, float maxVal) {
@@ -152,9 +166,9 @@ static NSDictionary *resolveCraneIdentity(NSString *homePath, NSString *bundleID
     NSString *craneID = nil;
     NSString *craneName = nil;
 
-    const char *envName = getenv("CRANE_CONTAINER_NAME");
-    const char *envID = getenv("CRANE_CONTAINER_ID");
-    const char *envIdent = getenv("CRANE_IDENTIFIER");
+    const char *envName = readEnvUnfiltered("CRANE_CONTAINER_NAME");
+    const char *envID = readEnvUnfiltered("CRANE_CONTAINER_ID");
+    const char *envIdent = readEnvUnfiltered("CRANE_IDENTIFIER");
 
     if (envName && envName[0] != '\0') craneName = [NSString stringWithUTF8String:envName];
     if (envID && envID[0] != '\0') craneID = [NSString stringWithUTF8String:envID];
@@ -516,6 +530,7 @@ static void ensureProfileLoaded(void) {
                 s_cachedCFTimeZone = CFTimeZoneCreateWithName(kCFAllocatorDefault, (__bridge CFStringRef)tzName, true);
                 setenv("TZ", [tzName UTF8String], 1);
                 tzset();
+                CFTimeZoneResetSystem();
                 [NSTimeZone setDefaultTimeZone:tzObj];
             }
         }
@@ -686,6 +701,17 @@ static int custom_gethostname(char *name, size_t namelen) {
         }
     }
     return orig_gethostname(name, namelen);
+}
+
+static char *custom_getenv(const char *name) {
+    if (!orig_getenv) return NULL;
+    if (name && !s_inInternalCall && isSensitiveEnvVarName(name)) {
+        ensureProfileReadyInline();
+        if (s_spoofSecurity) {
+            return NULL;
+        }
+    }
+    return orig_getenv(name);
 }
 
 static CFTimeZoneRef custom_CFTimeZoneCopySystem(void) {
@@ -865,38 +891,44 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 }
 %end
 
-// Paridad de idioma en NSUserDefaults si el iPhone esta configurado en otro idioma
+// Paridad de idioma en NSUserDefaults con inicializacion temprana garantizada
 %hook NSUserDefaults
 - (id)objectForKey:(NSString *)defaultName {
-    if (defaultName && !s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation) {
-        if ([defaultName isEqualToString:@"AppleLanguages"] && s_cachedPreferredLangs) {
-            return s_cachedPreferredLangs;
-        }
-        if ([defaultName isEqualToString:@"AppleLocale"] && s_cachedLocaleObj) {
-            return [s_cachedLocaleObj localeIdentifier];
+    if (defaultName && !s_inInternalCall) {
+        BOOL isLangs = [defaultName isEqualToString:@"AppleLanguages"];
+        BOOL isLoc = !isLangs && [defaultName isEqualToString:@"AppleLocale"];
+        if (isLangs || isLoc) {
+            ensureProfileReadyInline();
+            if (s_spoofLocation) {
+                if (isLangs && s_cachedPreferredLangs) return s_cachedPreferredLangs;
+                if (isLoc && s_cachedLocaleObj) return [s_cachedLocaleObj localeIdentifier];
+            }
         }
     }
     return %orig;
 }
 - (NSArray *)arrayForKey:(NSString *)defaultName {
-    if (defaultName && !s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation) {
-        if ([defaultName isEqualToString:@"AppleLanguages"] && s_cachedPreferredLangs) {
+    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLanguages"]) {
+        ensureProfileReadyInline();
+        if (s_spoofLocation && s_cachedPreferredLangs) {
             return s_cachedPreferredLangs;
         }
     }
     return %orig;
 }
 - (NSArray<NSString *> *)stringArrayForKey:(NSString *)defaultName {
-    if (defaultName && !s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation) {
-        if ([defaultName isEqualToString:@"AppleLanguages"] && s_cachedPreferredLangs) {
+    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLanguages"]) {
+        ensureProfileReadyInline();
+        if (s_spoofLocation && s_cachedPreferredLangs) {
             return s_cachedPreferredLangs;
         }
     }
     return %orig;
 }
 - (NSString *)stringForKey:(NSString *)defaultName {
-    if (defaultName && !s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation) {
-        if ([defaultName isEqualToString:@"AppleLocale"] && s_cachedLocaleObj) {
+    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLocale"]) {
+        ensureProfileReadyInline();
+        if (s_spoofLocation && s_cachedLocaleObj) {
             return [s_cachedLocaleObj localeIdentifier];
         }
     }
@@ -904,35 +936,43 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 }
 %end
 
-// Ocultar unicamente nuestro archivo local dentro de Library/ del contenedor
+// Ocultar unicamente nuestro archivo local dentro de Library/ del contenedor (fast-path)
 %hook NSFileManager
 - (BOOL)fileExistsAtPath:(NSString *)path {
-    ensureProfileReadyInline();
-    if (s_spoofSecurity && !s_inInternalCall && isOwnConfigPath(path)) return NO;
+    if (!s_inInternalCall && isOwnConfigPath(path)) {
+        ensureProfileReadyInline();
+        if (s_spoofSecurity) return NO;
+    }
     return %orig;
 }
 - (BOOL)fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
-    ensureProfileReadyInline();
-    if (s_spoofSecurity && !s_inInternalCall && isOwnConfigPath(path)) return NO;
+    if (!s_inInternalCall && isOwnConfigPath(path)) {
+        ensureProfileReadyInline();
+        if (s_spoofSecurity) return NO;
+    }
     return %orig;
 }
 - (NSDictionary<NSFileAttributeKey, id> *)attributesOfItemAtPath:(NSString *)path error:(NSError * _Nullable *)error {
-    ensureProfileReadyInline();
-    if (s_spoofSecurity && !s_inInternalCall && isOwnConfigPath(path)) {
-        if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-        return nil;
+    if (!s_inInternalCall && isOwnConfigPath(path)) {
+        ensureProfileReadyInline();
+        if (s_spoofSecurity) {
+            if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
+            return nil;
+        }
     }
     return %orig;
 }
 - (NSArray<NSString *> *)contentsOfDirectoryAtPath:(NSString *)path error:(NSError * _Nullable *)error {
     NSArray<NSString *> *orig = %orig;
-    ensureProfileReadyInline();
-    if (!s_spoofSecurity || s_inInternalCall || !orig || orig.count == 0) return orig;
-    if (![orig containsObject:LOCAL_PROFILE_FILENAME]) return orig;
-
-    NSMutableArray<NSString *> *filtered = [orig mutableCopy];
-    [filtered removeObject:LOCAL_PROFILE_FILENAME];
-    return filtered;
+    if (!s_inInternalCall && orig && orig.count > 0 && [orig containsObject:LOCAL_PROFILE_FILENAME]) {
+        ensureProfileReadyInline();
+        if (s_spoofSecurity) {
+            NSMutableArray<NSString *> *filtered = [orig mutableCopy];
+            [filtered removeObject:LOCAL_PROFILE_FILENAME];
+            return filtered;
+        }
+    }
+    return orig;
 }
 %end
 
@@ -945,6 +985,9 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 
     void *symGethostname = dlsym(RTLD_DEFAULT, "gethostname");
     if (symGethostname) MSHookFunction(symGethostname, (void *)custom_gethostname, (void **)&orig_gethostname);
+
+    void *symGetenv = dlsym(RTLD_DEFAULT, "getenv");
+    if (symGetenv) MSHookFunction(symGetenv, (void *)custom_getenv, (void **)&orig_getenv);
 
     void *symCFTimeZoneSys = dlsym(RTLD_DEFAULT, "CFTimeZoneCopySystem");
     if (symCFTimeZoneSys) MSHookFunction(symCFTimeZoneSys, (void *)custom_CFTimeZoneCopySystem, (void **)&orig_CFTimeZoneCopySystem);
