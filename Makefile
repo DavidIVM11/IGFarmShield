@@ -1,4 +1,4 @@
-# IGFarmShield v2.5.4
+# IGFarmShield v2.6.0
 TARGET := iphone:clang:latest:15.0
 ARCHS = arm64
 INSTALL_TARGET_PROCESSES = Instagram Basel Edits Reddit Preferences
