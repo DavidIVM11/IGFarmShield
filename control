@@ -1,9 +1,9 @@
 Package: com.ivm.igfarmshield
 Name: IGFarmShield
-Version: 2.6.0
+Version: 2.6.1
 Architecture: iphoneos-arm64
-Description: Blindaje pasivo OFM, ocultacion de tunel VPN, relojes sincronizados, auditoria ipapi.is y espejo Edits para Crane.
+Description: Blindaje pasivo, auditoria de red precisa, visor de datos, asesor de reinicio y espejo Edits para Crane.
 Maintainer: IVM
 Author: IVM
 Section: Tweaks
-Depends: mobilesubstrate, preferenceloader, shell-cmds
+Depends: mobilesubstrate, preferenceloader
