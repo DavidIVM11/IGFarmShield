@@ -6,9 +6,6 @@
 #import <sys/types.h>
 #import <sys/time.h>
 #import <sys/sysctl.h>
-#import <sys/socket.h>
-#import <netinet/in.h>
-#import <ifaddrs.h>
 #import <os/lock.h>
 #import <dlfcn.h>
 #import <unistd.h>
@@ -75,12 +72,11 @@ static __thread BOOL s_inInternalCall = NO;
 static os_unfair_lock s_profileInitLock = OS_UNFAIR_LOCK_INIT;
 static BOOL s_toastShownThisSession = NO;
 
-// Hooks C seguros en ElleKit ARM64 (sin funciones hoja de reloj ni bloqueo de dyld)
+// 8 hooks C puros de sistema y region (cero intervencion en red ni relojes del kernel)
 static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_gethostname)(char *, size_t) = NULL;
 static char *(*orig_getenv)(const char *) = NULL;
-static int (*orig_getifaddrs)(struct ifaddrs **) = NULL;
 static CFTimeZoneRef (*orig_CFTimeZoneCopySystem)(void) = NULL;
 static CFTimeZoneRef (*orig_CFTimeZoneCopyDefault)(void) = NULL;
 static CFLocaleRef (*orig_CFLocaleCopyCurrent)(void) = NULL;
@@ -107,38 +103,13 @@ static inline const char *readEnvUnfiltered(const char *name) {
     return orig_getenv ? orig_getenv(name) : getenv(name);
 }
 
+// Fast-path por primer caracter: costo practicamente nulo en llamadas frecuentes
 static inline BOOL isSensitiveEnvVarName(const char *name) {
     if (!name) return NO;
-    return (strcmp(name, "DYLD_INSERT_LIBRARIES") == 0 ||
-            strcmp(name, "_MSSafeMode") == 0 ||
-            strcmp(name, "_SafeMode") == 0 ||
-            strncmp(name, "CRANE_", 6) == 0);
-}
-
-// Filtra tuneles VPN activos (Shadowrocket IPv4 / IPv6 global) dejando intactas utun link-local nativas de iOS
-static inline BOOL isShadowrocketOrVPNIfa(const struct ifaddrs *ifa) {
-    if (!ifa || !ifa->ifa_name || ifa->ifa_name[0] == '\0') return NO;
-    const char *name = ifa->ifa_name;
-
-    if (strncasecmp(name, "tun", 3) == 0 ||
-        strncasecmp(name, "tap", 3) == 0 ||
-        strncasecmp(name, "ppp", 3) == 0 ||
-        strncasecmp(name, "wg", 2) == 0) {
-        return YES;
-    }
-
-    if (strncasecmp(name, "utun", 4) == 0 && ifa->ifa_addr) {
-        sa_family_t fam = ifa->ifa_addr->sa_family;
-        if (fam == AF_INET) {
-            return YES;
-        }
-        if (fam == AF_INET6) {
-            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
-            if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
-                return YES;
-            }
-        }
-    }
+    char c = name[0];
+    if (c == 'D') return (strcmp(name, "DYLD_INSERT_LIBRARIES") == 0);
+    if (c == '_') return (strcmp(name, "_MSSafeMode") == 0 || strcmp(name, "_SafeMode") == 0);
+    if (c == 'C') return (strncmp(name, "CRANE_", 6) == 0);
     return NO;
 }
 
@@ -167,9 +138,21 @@ static uint64_t randomSeed64(NSString *salt) {
     return hash ^ r;
 }
 
-static BOOL isOwnConfigPath(NSString *path) {
-    if (!path || path.length == 0) return NO;
+// Fast-path: descarta rutas de cache/media sin escanear el string completo
+static inline BOOL isOwnConfigPath(NSString *path) {
+    if (!path || path.length < 25) return NO;
+    if (![path hasSuffix:@".plist"] && ![path hasSuffix:@".PLIST"]) return NO;
     return ([path rangeOfString:LOCAL_PROFILE_FILENAME options:NSCaseInsensitiveSearch].location != NSNotFound);
+}
+
+static inline BOOL isContainerLibraryDir(NSString *path) {
+    if (!path || path.length < 8) return NO;
+    return ([path hasSuffix:@"/Library"] || [path hasSuffix:@"/Library/"]);
+}
+
+static NSString *normalizedContainerKey(NSString *raw) {
+    if (![raw isKindOfClass:[NSString class]] || raw.length == 0) return @"";
+    return [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
 static BOOL isJailbreakURLScheme(NSString *schemeRaw) {
@@ -331,6 +314,9 @@ static NSDictionary *findMatchingSettingsEntry(NSDictionary *byUUID,
                                                NSString *craneName) {
     if (![byUUID isKindOfClass:[NSDictionary class]] || byUUID.count == 0) return nil;
 
+    NSString *normName = normalizedContainerKey(craneName);
+    NSString *normID = normalizedContainerKey(craneID);
+
     // En Edits (com.burbn.basel), la fuente de verdad es el perfil espejo de Instagram con el mismo nombre
     if ([bundleID caseInsensitiveCompare:BUNDLE_ID_EDITS] == NSOrderedSame) {
         for (NSString *existingKey in byUUID) {
@@ -339,14 +325,14 @@ static NSDictionary *findMatchingSettingsEntry(NSDictionary *byUUID,
             if (![cand[@"bundleID"] isKindOfClass:[NSString class]] ||
                 [cand[@"bundleID"] caseInsensitiveCompare:BUNDLE_ID_INSTAGRAM] != NSOrderedSame) continue;
 
-            NSString *candName = [cand[@"containerName"] isKindOfClass:[NSString class]] ? cand[@"containerName"] : @"";
-            NSString *candCraneID = [cand[@"craneIdentifier"] isKindOfClass:[NSString class]] ? cand[@"craneIdentifier"] : @"";
+            NSString *candName = normalizedContainerKey(cand[@"containerName"]);
+            NSString *candCraneID = normalizedContainerKey(cand[@"craneIdentifier"]);
 
-            if (craneName.length > 0 && [candName caseInsensitiveCompare:craneName] == NSOrderedSame) {
+            if (normName.length > 0 && [candName caseInsensitiveCompare:normName] == NSOrderedSame) {
                 return cand;
             }
-            if (craneID.length > 0 && [craneID caseInsensitiveCompare:@"Default"] != NSOrderedSame &&
-                [candCraneID caseInsensitiveCompare:craneID] == NSOrderedSame) {
+            if (normID.length > 0 && [normID caseInsensitiveCompare:@"Default"] != NSOrderedSame &&
+                [candCraneID caseInsensitiveCompare:normID] == NSOrderedSame) {
                 return cand;
             }
         }
@@ -363,12 +349,12 @@ static NSDictionary *findMatchingSettingsEntry(NSDictionary *byUUID,
             [cand[@"bundleID"] caseInsensitiveCompare:bundleID] != NSOrderedSame) continue;
 
         NSString *candPath = [cand[@"path"] isKindOfClass:[NSString class]] ? cand[@"path"] : @"";
-        NSString *candCraneID = [cand[@"craneIdentifier"] isKindOfClass:[NSString class]] ? cand[@"craneIdentifier"] : @"";
-        NSString *candName = [cand[@"containerName"] isKindOfClass:[NSString class]] ? cand[@"containerName"] : @"";
+        NSString *candCraneID = normalizedContainerKey(cand[@"craneIdentifier"]);
+        NSString *candName = normalizedContainerKey(cand[@"containerName"]);
 
         if ([candPath isEqualToString:homePath] ||
-            (candCraneID.length > 0 && ![candCraneID isEqualToString:@"Default"] && [candCraneID caseInsensitiveCompare:craneID] == NSOrderedSame) ||
-            (craneName.length > 0 && ![craneName isEqualToString:@"Default"] && [candName caseInsensitiveCompare:craneName] == NSOrderedSame)) {
+            (candCraneID.length > 0 && [candCraneID caseInsensitiveCompare:@"Default"] != NSOrderedSame && [candCraneID caseInsensitiveCompare:normID] == NSOrderedSame) ||
+            (normName.length > 0 && [normName caseInsensitiveCompare:@"Default"] != NSOrderedSame && [candName caseInsensitiveCompare:normName] == NSOrderedSame)) {
             return cand;
         }
     }
@@ -500,7 +486,7 @@ static void ensureProfileLoaded(void) {
     strlcpy(s_cachedBootUUIDC, [currentBootUUID UTF8String], sizeof(s_cachedBootUUIDC));
     time_t nowEpoch = time(NULL);
 
-    // Resolver activacion en modo fail-closed
+    // Resolver activacion en modo fail-closed (no activa blindaje sorpresa en contenedores sin auditar)
     if (canReadGlobal) {
         BOOL masterOn = [loadedGlobal[@"masterEnabled"] boolValue];
         BOOL appOn = isInstagramFamilyBundle(bundleID)
@@ -591,7 +577,7 @@ static void ensureProfileLoaded(void) {
     s_sessionVolume = clampFloat(rawVol + volJitter, 0.10f, 0.90f);
     s_sessionPasteboardCount = MAX(1, rawPb + pbJitter);
 
-    // Offset determinista de disco libre por contenedor (1.2 GB - 8.8 GB alineado a 4 KB)
+    // Offset determinista de disco libre por contenedor (1.2 GB - 8.8 GB alineado a bloques de 4 KB)
     uint64_t diskSeed = deterministicHash64([NSString stringWithFormat:@"disk_%@", currentBootUUID]);
     uint64_t minDiskOff = 1200ULL * 1024ULL * 1024ULL;
     uint64_t spanDiskOff = 7600ULL * 1024ULL * 1024ULL;
@@ -666,7 +652,7 @@ static void showOptionalDebugToast(int attempt) {
 }
 
 // ============================================================================
-// HOOKS C DE ESPACIO DE USUARIO (COHERENCIA CON OBJECTIVE-C Y RED)
+// HOOKS C DE ESPACIO DE USUARIO (COHERENCIA CON OBJECTIVE-C, CERO RED)
 // ============================================================================
 static int writeStringToSysctlBuffer(const char *str, void *oldp, size_t *oldlenp) {
     size_t len = strlen(str) + 1;
@@ -731,39 +717,6 @@ static char *custom_getenv(const char *name) {
         return NULL;
     }
     return orig_getenv(name);
-}
-
-// Oculta tuneles activos de Shadowrocket preservando siempre el puntero base para freeifaddrs()
-static int custom_getifaddrs(struct ifaddrs **ifap) {
-    if (!orig_getifaddrs) return -1;
-    int rc = orig_getifaddrs(ifap);
-    if (rc != 0 || !ifap || !*ifap || s_inInternalCall || !isProfileReadyAcquire() || !s_spoofSecurity) {
-        return rc;
-    }
-
-    struct ifaddrs *head = *ifap;
-    if (isShadowrocketOrVPNIfa(head)) {
-        struct ifaddrs *good = head->ifa_next;
-        while (good && isShadowrocketOrVPNIfa(good)) {
-            good = good->ifa_next;
-        }
-        if (good) {
-            *head = *good;
-        }
-    }
-
-    struct ifaddrs *prev = head;
-    struct ifaddrs *cur = head->ifa_next;
-    while (cur) {
-        if (isShadowrocketOrVPNIfa(cur)) {
-            prev->ifa_next = cur->ifa_next;
-            cur = prev->ifa_next;
-        } else {
-            prev = cur;
-            cur = cur->ifa_next;
-        }
-    }
-    return rc;
 }
 
 static CFTimeZoneRef custom_CFTimeZoneCopySystem(void) {
@@ -889,6 +842,13 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     }
     return %orig;
 }
+- (BOOL)isLowPowerModeEnabled {
+    ensureProfileReadyInline();
+    if (s_spoofHardware && !s_inInternalCall) {
+        return NO;
+    }
+    return %orig;
+}
 - (NSDictionary<NSString *, NSString *> *)environment {
     ensureProfileReadyInline();
     NSDictionary *orig = %orig;
@@ -974,24 +934,28 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 }
 %end
 
-// Paridad de idioma en NSUserDefaults: dispara carga temprana solo tras terminar %ctor (Crane ya listo)
+// Paridad de idioma en NSUserDefaults con fast-path por longitud (solo tras terminar %ctor)
 %hook NSUserDefaults
 - (id)objectForKey:(NSString *)defaultName {
     if (defaultName && !s_inInternalCall) {
-        BOOL isLangs = [defaultName isEqualToString:@"AppleLanguages"];
-        BOOL isLoc = !isLangs && [defaultName isEqualToString:@"AppleLocale"];
-        if ((isLangs || isLoc) && isCtorFinishedAcquire()) {
-            ensureProfileReadyInline();
-            if (s_spoofLocation) {
-                if (isLangs && s_cachedPreferredLangs) return s_cachedPreferredLangs;
-                if (isLoc && s_cachedLocaleID) return s_cachedLocaleID;
+        NSUInteger len = defaultName.length;
+        if ((len == 14 || len == 11) && isCtorFinishedAcquire()) {
+            BOOL isLangs = (len == 14 && [defaultName isEqualToString:@"AppleLanguages"]);
+            BOOL isLoc = (len == 11 && [defaultName isEqualToString:@"AppleLocale"]);
+            if (isLangs || isLoc) {
+                ensureProfileReadyInline();
+                if (s_spoofLocation) {
+                    if (isLangs && s_cachedPreferredLangs) return s_cachedPreferredLangs;
+                    if (isLoc && s_cachedLocaleID) return s_cachedLocaleID;
+                }
             }
         }
     }
     return %orig;
 }
 - (NSArray *)arrayForKey:(NSString *)defaultName {
-    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLanguages"] && isCtorFinishedAcquire()) {
+    if (defaultName && !s_inInternalCall && defaultName.length == 14 && isCtorFinishedAcquire() &&
+        [defaultName isEqualToString:@"AppleLanguages"]) {
         ensureProfileReadyInline();
         if (s_spoofLocation && s_cachedPreferredLangs) {
             return s_cachedPreferredLangs;
@@ -1000,7 +964,8 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     return %orig;
 }
 - (NSArray<NSString *> *)stringArrayForKey:(NSString *)defaultName {
-    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLanguages"] && isCtorFinishedAcquire()) {
+    if (defaultName && !s_inInternalCall && defaultName.length == 14 && isCtorFinishedAcquire() &&
+        [defaultName isEqualToString:@"AppleLanguages"]) {
         ensureProfileReadyInline();
         if (s_spoofLocation && s_cachedPreferredLangs) {
             return s_cachedPreferredLangs;
@@ -1009,7 +974,8 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     return %orig;
 }
 - (NSString *)stringForKey:(NSString *)defaultName {
-    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLocale"] && isCtorFinishedAcquire()) {
+    if (defaultName && !s_inInternalCall && defaultName.length == 11 && isCtorFinishedAcquire() &&
+        [defaultName isEqualToString:@"AppleLocale"]) {
         ensureProfileReadyInline();
         if (s_spoofLocation && s_cachedLocaleID) {
             return s_cachedLocaleID;
@@ -1047,7 +1013,8 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 }
 - (NSArray<NSString *> *)contentsOfDirectoryAtPath:(NSString *)path error:(NSError * _Nullable *)error {
     NSArray<NSString *> *orig = %orig;
-    if (!s_inInternalCall && orig && orig.count > 0 && [orig containsObject:LOCAL_PROFILE_FILENAME]) {
+    if (!s_inInternalCall && orig && orig.count > 0 && isContainerLibraryDir(path) &&
+        [orig containsObject:LOCAL_PROFILE_FILENAME]) {
         ensureProfileReadyInline();
         if (s_spoofSecurity) {
             NSMutableArray<NSString *> *filtered = [orig mutableCopy];
@@ -1121,9 +1088,6 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 
     void *symGetenv = dlsym(RTLD_DEFAULT, "getenv");
     if (symGetenv) MSHookFunction(symGetenv, (void *)custom_getenv, (void **)&orig_getenv);
-
-    void *symGetifaddrs = dlsym(RTLD_DEFAULT, "getifaddrs");
-    if (symGetifaddrs) MSHookFunction(symGetifaddrs, (void *)custom_getifaddrs, (void **)&orig_getifaddrs);
 
     void *symCFTimeZoneSys = dlsym(RTLD_DEFAULT, "CFTimeZoneCopySystem");
     if (symCFTimeZoneSys) MSHookFunction(symCFTimeZoneSys, (void *)custom_CFTimeZoneCopySystem, (void **)&orig_CFTimeZoneCopySystem);
