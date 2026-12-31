@@ -6,6 +6,8 @@
 #import <sys/types.h>
 #import <sys/time.h>
 #import <sys/sysctl.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
 #import <ifaddrs.h>
 #import <os/lock.h>
 #import <dlfcn.h>
@@ -39,6 +41,7 @@ void MSHookFunction(void *symbol, void *replace, void **result);
 // ============================================================================
 // ESTADO INMUTABLE EN RAM (SINCRONIZADO CON BARRERA ATOMICA ARM64)
 // ============================================================================
+static BOOL s_ctorFinished = NO;
 static BOOL s_profileInitialized = NO;
 static BOOL s_shieldActive = NO;
 static BOOL s_spoofIDs = NO;
@@ -50,8 +53,6 @@ static BOOL s_isEditsProcess = NO;
 
 static NSMutableDictionary *s_liveProfile = nil;
 static NSTimeInterval s_sessionStartEpoch = 0;
-static NSTimeInterval s_launchSystemUptime = 0;
-static double s_baseAwakeUptimeSec = 3600.0;
 
 static float s_sessionBatteryBase = 0.62f;
 static float s_sessionBrightness = 0.48f;
@@ -60,10 +61,6 @@ static NSInteger s_sessionPasteboardCount = 8;
 static NSInteger s_launchPasteboardCount = -1;
 static uint64_t s_diskFreeOffsetBytes = 0;
 
-static time_t s_spoofedBootSec = 0;
-static suseconds_t s_spoofedBootUsec = 0;
-static long long s_bootOffsetSec = 0;
-static long long s_awakeOffsetSec = 0;
 static char s_cachedBootUUIDC[64] = {0};
 
 static NSString *s_cachedContainerName = @"Default";
@@ -78,22 +75,22 @@ static __thread BOOL s_inInternalCall = NO;
 static os_unfair_lock s_profileInitLock = OS_UNFAIR_LOCK_INIT;
 static BOOL s_toastShownThisSession = NO;
 
-// Hooks C de espacio de usuario seguros en ElleKit (ARM64)
+// Hooks C seguros en ElleKit ARM64 (sin funciones hoja de reloj ni bloqueo de dyld)
 static int (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = NULL;
 static int (*orig_gethostname)(char *, size_t) = NULL;
 static char *(*orig_getenv)(const char *) = NULL;
 static int (*orig_getifaddrs)(struct ifaddrs **) = NULL;
-static int (*orig_clock_gettime)(clockid_t, struct timespec *) = NULL;
-static uint64_t (*orig_clock_gettime_nsec_np)(clockid_t) = NULL;
-static CFDictionaryRef (*orig_CFNetworkCopySystemProxySettings)(void) = NULL;
-static CFPropertyListRef (*orig_CFPreferencesCopyAppValue)(CFStringRef, CFStringRef) = NULL;
 static CFTimeZoneRef (*orig_CFTimeZoneCopySystem)(void) = NULL;
 static CFTimeZoneRef (*orig_CFTimeZoneCopyDefault)(void) = NULL;
 static CFLocaleRef (*orig_CFLocaleCopyCurrent)(void) = NULL;
 static CFArrayRef (*orig_CFLocaleCopyPreferredLanguages)(void) = NULL;
 
 static void ensureProfileLoaded(void);
+
+static inline BOOL isCtorFinishedAcquire(void) {
+    return __atomic_load_n(&s_ctorFinished, __ATOMIC_ACQUIRE);
+}
 
 static inline BOOL isProfileReadyAcquire(void) {
     return __atomic_load_n(&s_profileInitialized, __ATOMIC_ACQUIRE);
@@ -118,14 +115,31 @@ static inline BOOL isSensitiveEnvVarName(const char *name) {
             strncmp(name, "CRANE_", 6) == 0);
 }
 
-// Filtra tuneles proxy/VPN sin tocar en0/pdp_ip0 ni ipsec* (VoWiFi)
-static inline BOOL isVPNInterfaceNameC(const char *ifName) {
-    if (!ifName || ifName[0] == '\0') return NO;
-    return (strncasecmp(ifName, "utun", 4) == 0 ||
-            strncasecmp(ifName, "tun", 3) == 0 ||
-            strncasecmp(ifName, "tap", 3) == 0 ||
-            strncasecmp(ifName, "ppp", 3) == 0 ||
-            strncasecmp(ifName, "wg", 2) == 0);
+// Filtra tuneles VPN activos (Shadowrocket IPv4 / IPv6 global) dejando intactas utun link-local nativas de iOS
+static inline BOOL isShadowrocketOrVPNIfa(const struct ifaddrs *ifa) {
+    if (!ifa || !ifa->ifa_name || ifa->ifa_name[0] == '\0') return NO;
+    const char *name = ifa->ifa_name;
+
+    if (strncasecmp(name, "tun", 3) == 0 ||
+        strncasecmp(name, "tap", 3) == 0 ||
+        strncasecmp(name, "ppp", 3) == 0 ||
+        strncasecmp(name, "wg", 2) == 0) {
+        return YES;
+    }
+
+    if (strncasecmp(name, "utun", 4) == 0 && ifa->ifa_addr) {
+        sa_family_t fam = ifa->ifa_addr->sa_family;
+        if (fam == AF_INET) {
+            return YES;
+        }
+        if (fam == AF_INET6) {
+            const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)ifa->ifa_addr;
+            if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr)) {
+                return YES;
+            }
+        }
+    }
+    return NO;
 }
 
 static float clampFloat(float val, float minVal, float maxVal) {
@@ -158,56 +172,6 @@ static BOOL isOwnConfigPath(NSString *path) {
     return ([path rangeOfString:LOCAL_PROFILE_FILENAME options:NSCaseInsensitiveSearch].location != NSNotFound);
 }
 
-// Fast-path: evita sobrecarga en rutas normales del contenedor y del sistema
-static BOOL isJailbreakArtifactPath(NSString *path) {
-    if (!path || path.length < 7) return NO;
-    if ([path characterAtIndex:0] != '/') return NO;
-    if ([path hasPrefix:@"/var/mobile/Containers/"] ||
-        [path hasPrefix:@"/private/var/mobile/Containers/"] ||
-        [path hasPrefix:@"/System/"]) {
-        return NO;
-    }
-
-    if ([path isEqualToString:@"/var/jb"] || [path hasPrefix:@"/var/jb/"] ||
-        [path isEqualToString:@"/private/var/jb"] || [path hasPrefix:@"/private/var/jb/"]) {
-        return YES;
-    }
-
-    static NSArray<NSString *> *jbPaths = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        jbPaths = @[
-            @"/Applications/Cydia.app",
-            @"/Applications/Sileo.app",
-            @"/Applications/Zebra.app",
-            @"/Applications/Filza.app",
-            @"/Applications/TrollStore.app",
-            @"/Library/MobileSubstrate",
-            @"/usr/lib/TweakInject",
-            @"/usr/sbin/sshd",
-            @"/usr/libexec/sftp-server",
-            @"/bin/bash",
-            @"/etc/apt",
-            @"/var/lib/apt",
-            @"/private/var/lib/apt",
-            @"/var/lib/cydia",
-            @"/private/var/lib/cydia",
-            @"/var/lib/dpkg",
-            @"/private/var/lib/dpkg",
-            @"/var/cache/apt",
-            @"/private/var/stash",
-            @"/var/checkra1n.dmg",
-            @"/.installed_unc0ver",
-            @"/.bootstrapped_electra"
-        ];
-    });
-
-    for (NSString *prefix in jbPaths) {
-        if ([path hasPrefix:prefix]) return YES;
-    }
-    return NO;
-}
-
 static BOOL isJailbreakURLScheme(NSString *schemeRaw) {
     if (!schemeRaw || schemeRaw.length == 0) return NO;
     NSString *s = [schemeRaw lowercaseString];
@@ -218,9 +182,7 @@ static BOOL isJailbreakURLScheme(NSString *schemeRaw) {
             [s isEqualToString:@"filza"] ||
             [s isEqualToString:@"undecimus"] ||
             [s isEqualToString:@"dopamine"] ||
-            [s isEqualToString:@"trollstore"] ||
-            [s isEqualToString:@"activator"] ||
-            [s isEqualToString:@"santander"]);
+            [s isEqualToString:@"trollstore"]);
 }
 
 static BOOL isInstagramFamilyBundle(NSString *bundleID) {
@@ -229,16 +191,25 @@ static BOOL isInstagramFamilyBundle(NSString *bundleID) {
             [bundleID caseInsensitiveCompare:BUNDLE_ID_EDITS] == NSOrderedSame);
 }
 
-// Mantiene un piso seguro de 2 GB para que Edits nunca bloquee exportaciones de video
+// Compara locale ignorando sufijos de iOS (@calendar=gregorian, @rg=...) para evitar copias en cada scroll
+static BOOL localeMatchesTarget(NSLocale *loc, NSString *targetID) {
+    if (!loc || targetID.length == 0) return YES;
+    NSString *curID = loc.localeIdentifier;
+    if (!curID || curID.length == 0) return NO;
+    if ([curID caseInsensitiveCompare:targetID] == NSOrderedSame) return YES;
+    NSRange atRange = [curID rangeOfString:@"@"];
+    if (atRange.location != NSNotFound) {
+        NSString *baseID = [curID substringToIndex:atRange.location];
+        if ([baseID caseInsensitiveCompare:targetID] == NSOrderedSame) return YES;
+    }
+    return NO;
+}
+
 static uint64_t adjustFreeDiskBytes(uint64_t realFree) {
     static const uint64_t kMinSafeFreeBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
     if (s_diskFreeOffsetBytes == 0 || realFree <= kMinSafeFreeBytes) return realFree;
     if (realFree > s_diskFreeOffsetBytes + kMinSafeFreeBytes) {
         return realFree - s_diskFreeOffsetBytes;
-    }
-    uint64_t proportional = (s_diskFreeOffsetBytes % ((realFree / 7ULL) + 1ULL)) & ~4095ULL;
-    if (realFree > proportional + (512ULL * 1024ULL * 1024ULL)) {
-        return realFree - proportional;
     }
     return realFree;
 }
@@ -267,12 +238,12 @@ static float computeOrganicBatteryBase(NSString *bootUUID, float rawBat, time_t 
     NSString *dayKey = [NSString stringWithFormat:@"%@_%.2f_%lld", bootUUID ?: @"", rawBat, localDay];
     uint64_t dSeed = deterministicHash64(dayKey);
 
-    int wakeHour = 6 + (int)(dSeed % 5ULL);                                 // 06:00 - 10:00 local
-    float morningCharge = 0.84f + ((float)((dSeed >> 4) % 13ULL) * 0.01f);  // 84% - 96%
-    float drainPerHour = 0.032f + ((float)((dSeed >> 10) % 21ULL) * 0.001f);// 3.2% - 5.2% / hora
-    BOOL middayTopUp = (((dSeed >> 16) % 3ULL) == 0ULL);                    // ~33% dias con recarga breve
-    int topUpHour = 14 + (int)((dSeed >> 18) % 5ULL);                       // 14:00 - 18:00 local
-    float topUpGain = 0.22f + ((float)((dSeed >> 22) % 18ULL) * 0.01f);     // +22% - +39%
+    int wakeHour = 6 + (int)(dSeed % 5ULL);
+    float morningCharge = 0.84f + ((float)((dSeed >> 4) % 13ULL) * 0.01f);
+    float drainPerHour = 0.032f + ((float)((dSeed >> 10) % 21ULL) * 0.001f);
+    BOOL middayTopUp = (((dSeed >> 16) % 3ULL) == 0ULL);
+    int topUpHour = 14 + (int)((dSeed >> 18) % 5ULL);
+    float topUpGain = 0.22f + ((float)((dSeed >> 22) % 18ULL) * 0.01f);
 
     int hoursSinceWake = localHour - wakeHour;
     if (hoursSinceWake < 0) hoursSinceWake += 24;
@@ -282,24 +253,9 @@ static float computeOrganicBatteryBase(NSString *bootUUID, float rawBat, time_t 
         level += topUpGain;
     }
 
-    // Variacion fina determinista por hora sin saltos irreales
     uint64_t hSeed = deterministicHash64([NSString stringWithFormat:@"%@_%lld_%d", dayKey, localDay, localHour]);
     float micro = ((int)(hSeed % 3ULL) - 1) * 0.01f;
     return clampFloat(level + micro, 0.19f, 0.96f);
-}
-
-// Lee el kern.boottime fisico real del kernel sin pasar por el hook
-static long long readRealKernelBootSec(void) {
-    int mib[2] = {CTL_KERN, KERN_BOOTTIME};
-    struct timeval realBoot = {0, 0};
-    size_t sz = sizeof(realBoot);
-    int rc = orig_sysctl
-        ? orig_sysctl(mib, 2, &realBoot, &sz, NULL, 0)
-        : sysctl(mib, 2, &realBoot, &sz, NULL, 0);
-    if (rc == 0 && realBoot.tv_sec > 1577836800LL) {
-        return (long long)realBoot.tv_sec;
-    }
-    return 0;
 }
 
 // ============================================================================
@@ -434,17 +390,6 @@ static void persistLocalProfileIfChanged(NSString *localPlistPath, NSDictionary 
     s_inInternalCall = prev;
 }
 
-static NSTimeInterval computeSpoofedSystemUptime(void) {
-    BOOL prev = s_inInternalCall;
-    s_inInternalCall = YES;
-    NSTimeInterval nowUp = [[NSProcessInfo processInfo] systemUptime];
-    s_inInternalCall = prev;
-
-    double delta = (s_launchSystemUptime > 0.0) ? (nowUp - s_launchSystemUptime) : 0.0;
-    if (delta < 0.0) delta = 0.0;
-    return s_baseAwakeUptimeSec + delta;
-}
-
 static void ensureProfileLoaded(void) {
     if (isProfileReadyAcquire() || s_inInternalCall) return;
     os_unfair_lock_lock(&s_profileInitLock);
@@ -455,7 +400,6 @@ static void ensureProfileLoaded(void) {
     s_inInternalCall = YES;
 
     s_sessionStartEpoch = CFAbsoluteTimeGetCurrent() + kCFAbsoluteTimeIntervalSince1970;
-    s_launchSystemUptime = [[NSProcessInfo processInfo] systemUptime];
 
     NSString *homePath = NSHomeDirectory() ?: @"";
     NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier] ?: BUNDLE_ID_INSTAGRAM;
@@ -551,66 +495,12 @@ static void ensureProfileLoaded(void) {
         }
     }
 
-    // Configurar Boot Session UUID, Boot Time y offsets sincronizados de reloj (CLOCK_MONOTONIC / CLOCK_UPTIME_RAW)
+    // Boot Session UUID aislado por contenedor (sin alterar boottime/uptime para 100% coherencia con relojes del kernel)
     NSString *currentBootUUID = profile[@"bootSessionUUID"] ?: [[NSUUID UUID] UUIDString];
     strlcpy(s_cachedBootUUIDC, [currentBootUUID UTF8String], sizeof(s_cachedBootUUIDC));
-
-    NSString *savedBootUUIDRef = profile[@"lastBootUUIDForTime"] ?: @"";
-    long long savedBootSec = [profile[@"spoofedBootEpoch"] longLongValue];
-    int savedBootUsec = [profile[@"spoofedBootUsec"] intValue];
     time_t nowEpoch = time(NULL);
 
-    long long realBootSec = readRealKernelBootSec();
-    long long realUptimeWall = (realBootSec > 0 && realBootSec < (long long)nowEpoch) ? ((long long)nowEpoch - realBootSec) : 0;
-    long long maxAllowedBootSec = (realBootSec > 0 && realBootSec < (long long)nowEpoch)
-        ? (realBootSec - 600LL)
-        : ((long long)nowEpoch - 600LL);
-    long long maxHistorySpan = (realUptimeWall > 0) ? (realUptimeWall + (30LL * 86400LL)) : (30LL * 86400LL);
-
-    BOOL hadPreviousBootRecord = (savedBootUUIDRef.length > 0);
-    BOOL bootUUIDRotated = ![savedBootUUIDRef isEqualToString:currentBootUUID];
-    BOOL bootViolatesPhysicalFloor = (savedBootSec > maxAllowedBootSec);
-    BOOL bootOutOfRange = (savedBootSec <= 0 || ((long long)nowEpoch - savedBootSec) > maxHistorySpan);
-
-    if (bootUUIDRotated || bootViolatesPhysicalFloor || bootOutOfRange) {
-        uint64_t bSeed = randomSeed64(currentBootUUID);
-        long long offsetSec = (hadPreviousBootRecord && bootUUIDRotated)
-            ? (1800LL + (long long)(bSeed % 14400ULL))
-            : (21600LL + (long long)(bSeed % 669600ULL));
-        long long anchorBase = (realBootSec > 0 && realBootSec < (long long)nowEpoch) ? realBootSec : (long long)nowEpoch;
-        savedBootSec = anchorBase - offsetSec;
-        savedBootUsec = (int)((bSeed >> 12) % 999999ULL);
-        profile[@"spoofedBootEpoch"] = @(savedBootSec);
-        profile[@"spoofedBootUsec"] = @(savedBootUsec);
-        profile[@"lastBootUUIDForTime"] = currentBootUUID;
-    }
-    s_spoofedBootSec = (time_t)savedBootSec;
-    s_spoofedBootUsec = (suseconds_t)savedBootUsec;
-
-    double wallSinceBoot = (double)((long long)nowEpoch - savedBootSec);
-    if (wallSinceBoot < s_launchSystemUptime + 600.0) {
-        wallSinceBoot = s_launchSystemUptime + 600.0;
-    }
-    uint64_t ratioSeed = deterministicHash64(currentBootUUID);
-    double awakeRatio = 0.72 + ((double)(ratioSeed % 17ULL) / 100.0);
-
-    if (realBootSec > 0 && realBootSec > savedBootSec) {
-        s_bootOffsetSec = realBootSec - savedBootSec;
-        long long awakeAdd = (long long)((double)s_bootOffsetSec * awakeRatio);
-        if (awakeAdd < 60LL) awakeAdd = 60LL;
-        if (awakeAdd > s_bootOffsetSec) awakeAdd = s_bootOffsetSec;
-        s_awakeOffsetSec = awakeAdd;
-        s_baseAwakeUptimeSec = s_launchSystemUptime + (double)s_awakeOffsetSec;
-    } else {
-        s_bootOffsetSec = 0;
-        s_awakeOffsetSec = 0;
-        double candidateAwake = wallSinceBoot * awakeRatio;
-        if (candidateAwake < s_launchSystemUptime + 60.0) candidateAwake = s_launchSystemUptime + 60.0;
-        if (candidateAwake > wallSinceBoot - 30.0) candidateAwake = wallSinceBoot - 30.0;
-        s_baseAwakeUptimeSec = candidateAwake;
-    }
-
-    // Resolver activacion en modo fail-closed (no activa blindaje sorpresa en contenedores sin auditar)
+    // Resolver activacion en modo fail-closed
     if (canReadGlobal) {
         BOOL masterOn = [loadedGlobal[@"masterEnabled"] boolValue];
         BOOL appOn = isInstagramFamilyBundle(bundleID)
@@ -649,7 +539,7 @@ static void ensureProfileLoaded(void) {
     s_spoofHardware = s_shieldActive && (profile[@"spoofHardware"] == nil ? YES : [profile[@"spoofHardware"] boolValue]);
     s_spoofSecurity = s_shieldActive && (profile[@"spoofSecurity"] == nil ? YES : [profile[@"spoofSecurity"] boolValue]);
 
-    // 1. Sincronizar Zona Horaria e Idioma primero (para que la curva de bateria use la hora local spoofeada)
+    // 1. Sincronizar Zona Horaria e Idioma primero (para que la curva de bateria use la hora local del proxy)
     if (s_spoofLocation) {
         NSString *tzName = profile[@"timeZone"];
         if ([tzName isKindOfClass:[NSString class]] && tzName.length > 0 &&
@@ -682,7 +572,7 @@ static void ensureProfileLoaded(void) {
         }
     }
 
-    // 2. Sensores con variacion organica determinista (coherente entre Instagram y Edits)
+    // 2. Sensores con curva diaria organica (coherente entre Instagram y Edits)
     float rawBat = profile[@"batteryLevel"] ? [profile[@"batteryLevel"] floatValue] : 0.62f;
     float rawBri = profile[@"brightness"] ? [profile[@"brightness"] floatValue] : 0.48f;
     float rawVol = profile[@"audioVolume"] ? [profile[@"audioVolume"] floatValue] : 0.40f;
@@ -701,7 +591,7 @@ static void ensureProfileLoaded(void) {
     s_sessionVolume = clampFloat(rawVol + volJitter, 0.10f, 0.90f);
     s_sessionPasteboardCount = MAX(1, rawPb + pbJitter);
 
-    // Offset determinista de disco libre por contenedor (1.2 GB - 8.8 GB alineado a bloques de 4 KB)
+    // Offset determinista de disco libre por contenedor (1.2 GB - 8.8 GB alineado a 4 KB)
     uint64_t diskSeed = deterministicHash64([NSString stringWithFormat:@"disk_%@", currentBootUUID]);
     uint64_t minDiskOff = 1200ULL * 1024ULL * 1024ULL;
     uint64_t spanDiskOff = 7600ULL * 1024ULL * 1024ULL;
@@ -713,7 +603,7 @@ static void ensureProfileLoaded(void) {
 }
 
 // ============================================================================
-// TOAST DE DIAGNOSTICO OPCIONAL (APAGADO EN PRODUCCION, SIN VENTANA PERSISTENTE)
+// TOAST DE DIAGNOSTICO OPCIONAL (APAGADO EN PRODUCCION)
 // ============================================================================
 static void showOptionalDebugToast(int attempt) {
     if (s_toastShownThisSession) return;
@@ -794,71 +684,6 @@ static int writeStringToSysctlBuffer(const char *str, void *oldp, size_t *oldlen
     return 0;
 }
 
-static int writeBootTimeToSysctlBuffer(void *oldp, size_t *oldlenp) {
-    size_t len = sizeof(struct timeval);
-    if (oldp == NULL) {
-        *oldlenp = len;
-        return 0;
-    }
-    if (*oldlenp < len) {
-        *oldlenp = len;
-        errno = ENOMEM;
-        return -1;
-    }
-    struct timeval tv;
-    tv.tv_sec = s_spoofedBootSec;
-    tv.tv_usec = s_spoofedBootUsec;
-    memcpy(oldp, &tv, len);
-    *oldlenp = len;
-    return 0;
-}
-
-static inline long long clockOffsetForClockID(clockid_t clk_id) {
-#ifdef CLOCK_MONOTONIC
-    if (clk_id == CLOCK_MONOTONIC) return s_bootOffsetSec;
-#endif
-#ifdef CLOCK_MONOTONIC_RAW
-    if (clk_id == CLOCK_MONOTONIC_RAW) return s_bootOffsetSec;
-#endif
-#ifdef CLOCK_MONOTONIC_RAW_APPROX
-    if (clk_id == CLOCK_MONOTONIC_RAW_APPROX) return s_bootOffsetSec;
-#endif
-#ifdef CLOCK_BOOTTIME
-    if (clk_id == CLOCK_BOOTTIME) return s_bootOffsetSec;
-#endif
-#ifdef CLOCK_UPTIME_RAW
-    if (clk_id == CLOCK_UPTIME_RAW) return s_awakeOffsetSec;
-#endif
-#ifdef CLOCK_UPTIME_RAW_APPROX
-    if (clk_id == CLOCK_UPTIME_RAW_APPROX) return s_awakeOffsetSec;
-#endif
-    return 0;
-}
-
-static int custom_clock_gettime(clockid_t clk_id, struct timespec *tp) {
-    if (!orig_clock_gettime) return -1;
-    int rc = orig_clock_gettime(clk_id, tp);
-    if (rc == 0 && tp && !s_inInternalCall && isProfileReadyAcquire() && s_spoofIDs) {
-        long long addSec = clockOffsetForClockID(clk_id);
-        if (addSec > 0) {
-            tp->tv_sec += (time_t)addSec;
-        }
-    }
-    return rc;
-}
-
-static uint64_t custom_clock_gettime_nsec_np(clockid_t clk_id) {
-    if (!orig_clock_gettime_nsec_np) return 0;
-    uint64_t ns = orig_clock_gettime_nsec_np(clk_id);
-    if (ns > 0 && !s_inInternalCall && isProfileReadyAcquire() && s_spoofIDs) {
-        long long addSec = clockOffsetForClockID(clk_id);
-        if (addSec > 0) {
-            ns += (uint64_t)addSec * 1000000000ULL;
-        }
-    }
-    return ns;
-}
-
 static int custom_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
     if (!orig_sysctlbyname) return -1;
     if (name && oldlenp && newp == NULL && !s_inInternalCall) {
@@ -866,9 +691,6 @@ static int custom_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, vo
         if (s_spoofIDs) {
             if (strcmp(name, "kern.bootsessionuuid") == 0 && s_cachedBootUUIDC[0] != '\0') {
                 return writeStringToSysctlBuffer(s_cachedBootUUIDC, oldp, oldlenp);
-            }
-            if (strcmp(name, "kern.boottime") == 0 && s_spoofedBootSec > 0) {
-                return writeBootTimeToSysctlBuffer(oldp, oldlenp);
             }
             if (strcmp(name, "kern.hostname") == 0) {
                 return writeStringToSysctlBuffer("iPhone", oldp, oldlenp);
@@ -880,15 +702,11 @@ static int custom_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, vo
 
 static int custom_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
     if (!orig_sysctl) return -1;
-    if (name && namelen == 2 && name[0] == CTL_KERN && oldlenp && newp == NULL && !s_inInternalCall) {
+    if (name && namelen == 2 && name[0] == CTL_KERN && name[1] == KERN_HOSTNAME &&
+        oldlenp && newp == NULL && !s_inInternalCall) {
         ensureProfileReadyInline();
         if (s_spoofIDs) {
-            if (name[1] == KERN_BOOTTIME && s_spoofedBootSec > 0) {
-                return writeBootTimeToSysctlBuffer(oldp, oldlenp);
-            }
-            if (name[1] == KERN_HOSTNAME) {
-                return writeStringToSysctlBuffer("iPhone", oldp, oldlenp);
-            }
+            return writeStringToSysctlBuffer("iPhone", oldp, oldlenp);
         }
     }
     return orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
@@ -906,18 +724,16 @@ static int custom_gethostname(char *name, size_t namelen) {
     return orig_gethostname(name, namelen);
 }
 
+// Lock-free: solo filtra tras cargar el perfil, nunca bloquea dyld ni el arranque de Crane
 static char *custom_getenv(const char *name) {
     if (!orig_getenv) return NULL;
-    if (name && !s_inInternalCall && isSensitiveEnvVarName(name)) {
-        ensureProfileReadyInline();
-        if (s_spoofSecurity) {
-            return NULL;
-        }
+    if (name && !s_inInternalCall && isProfileReadyAcquire() && s_spoofSecurity && isSensitiveEnvVarName(name)) {
+        return NULL;
     }
     return orig_getenv(name);
 }
 
-// Oculta interfaces tunel (utun/tun/tap/ppp/wg) preservando siempre el puntero base para freeifaddrs()
+// Oculta tuneles activos de Shadowrocket preservando siempre el puntero base para freeifaddrs()
 static int custom_getifaddrs(struct ifaddrs **ifap) {
     if (!orig_getifaddrs) return -1;
     int rc = orig_getifaddrs(ifap);
@@ -926,9 +742,9 @@ static int custom_getifaddrs(struct ifaddrs **ifap) {
     }
 
     struct ifaddrs *head = *ifap;
-    if (head->ifa_name && isVPNInterfaceNameC(head->ifa_name)) {
+    if (isShadowrocketOrVPNIfa(head)) {
         struct ifaddrs *good = head->ifa_next;
-        while (good && good->ifa_name && isVPNInterfaceNameC(good->ifa_name)) {
+        while (good && isShadowrocketOrVPNIfa(good)) {
             good = good->ifa_next;
         }
         if (good) {
@@ -939,7 +755,7 @@ static int custom_getifaddrs(struct ifaddrs **ifap) {
     struct ifaddrs *prev = head;
     struct ifaddrs *cur = head->ifa_next;
     while (cur) {
-        if (cur->ifa_name && isVPNInterfaceNameC(cur->ifa_name)) {
+        if (isShadowrocketOrVPNIfa(cur)) {
             prev->ifa_next = cur->ifa_next;
             cur = prev->ifa_next;
         } else {
@@ -948,54 +764,6 @@ static int custom_getifaddrs(struct ifaddrs **ifap) {
         }
     }
     return rc;
-}
-
-// Limpia unicamente las claves de tunel en __SCOPED__ sin romper el enrutamiento real del proxy
-static CFDictionaryRef custom_CFNetworkCopySystemProxySettings(void) {
-    CFDictionaryRef orig = orig_CFNetworkCopySystemProxySettings ? orig_CFNetworkCopySystemProxySettings() : NULL;
-    if (!orig || s_inInternalCall || !isProfileReadyAcquire() || !s_spoofSecurity) {
-        return orig;
-    }
-
-    NSDictionary *dict = (__bridge NSDictionary *)orig;
-    NSDictionary *scoped = [dict[@"__SCOPED__"] isKindOfClass:[NSDictionary class]] ? dict[@"__SCOPED__"] : nil;
-    if (!scoped || scoped.count == 0) {
-        return orig;
-    }
-
-    BOOL hasTunnelKey = NO;
-    for (id key in scoped) {
-        if ([key isKindOfClass:[NSString class]] && isVPNInterfaceNameC([(NSString *)key UTF8String])) {
-            hasTunnelKey = YES;
-            break;
-        }
-    }
-    if (!hasTunnelKey) {
-        return orig;
-    }
-
-    NSMutableDictionary *mutableDict = [dict mutableCopy];
-    NSMutableDictionary *cleanScoped = [scoped mutableCopy];
-    for (id key in [scoped allKeys]) {
-        if ([key isKindOfClass:[NSString class]] && isVPNInterfaceNameC([(NSString *)key UTF8String])) {
-            [cleanScoped removeObjectForKey:key];
-        }
-    }
-    mutableDict[@"__SCOPED__"] = cleanScoped;
-    CFRelease(orig);
-    return (__bridge_retained CFDictionaryRef)mutableDict;
-}
-
-static CFPropertyListRef custom_CFPreferencesCopyAppValue(CFStringRef key, CFStringRef applicationID) {
-    if (key && !s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation) {
-        if (CFStringCompare(key, CFSTR("AppleLanguages"), 0) == kCFCompareEqualTo && s_cachedPreferredLangs) {
-            return CFRetain((__bridge CFArrayRef)s_cachedPreferredLangs);
-        }
-        if (CFStringCompare(key, CFSTR("AppleLocale"), 0) == kCFCompareEqualTo && s_cachedLocaleID) {
-            return CFRetain((__bridge CFStringRef)s_cachedLocaleID);
-        }
-    }
-    return orig_CFPreferencesCopyAppValue ? orig_CFPreferencesCopyAppValue(key, applicationID) : NULL;
 }
 
 static CFTimeZoneRef custom_CFTimeZoneCopySystem(void) {
@@ -1096,7 +864,6 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 }
 %end
 
-// Contador aislado por contenedor con incremento natural si se copia dentro de la sesion
 %hook UIPasteboard
 - (NSInteger)changeCount {
     ensureProfileReadyInline();
@@ -1119,13 +886,6 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     ensureProfileReadyInline();
     if (s_spoofIDs) {
         return @"iPhone.local";
-    }
-    return %orig;
-}
-- (NSTimeInterval)systemUptime {
-    ensureProfileReadyInline();
-    if (s_spoofIDs && s_spoofedBootSec > 0 && !s_inInternalCall) {
-        return computeSpoofedSystemUptime();
     }
     return %orig;
 }
@@ -1188,7 +948,7 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     NSCalendar *cal = %orig;
     if (!s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation && cal) {
         BOOL tzDiff = (s_cachedTimeZoneObj && ![cal.timeZone.name isEqualToString:s_cachedTimeZoneObj.name]);
-        BOOL locDiff = (s_cachedLocaleID && ![cal.locale.localeIdentifier isEqualToString:s_cachedLocaleID]);
+        BOOL locDiff = (s_cachedLocaleID && !localeMatchesTarget(cal.locale, s_cachedLocaleID));
         if (tzDiff || locDiff) {
             NSCalendar *adjusted = [cal copy];
             if (s_cachedTimeZoneObj) adjusted.timeZone = s_cachedTimeZoneObj;
@@ -1202,7 +962,7 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     NSCalendar *cal = %orig;
     if (!s_inInternalCall && isProfileReadyAcquire() && s_spoofLocation && cal) {
         BOOL tzDiff = (s_cachedTimeZoneObj && ![cal.timeZone.name isEqualToString:s_cachedTimeZoneObj.name]);
-        BOOL locDiff = (s_cachedLocaleID && ![cal.locale.localeIdentifier isEqualToString:s_cachedLocaleID]);
+        BOOL locDiff = (s_cachedLocaleID && !localeMatchesTarget(cal.locale, s_cachedLocaleID));
         if (tzDiff || locDiff) {
             NSCalendar *adjusted = [cal copy];
             if (s_cachedTimeZoneObj) adjusted.timeZone = s_cachedTimeZoneObj;
@@ -1214,13 +974,13 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 }
 %end
 
-// Paridad de idioma en NSUserDefaults con inicializacion temprana garantizada
+// Paridad de idioma en NSUserDefaults: dispara carga temprana solo tras terminar %ctor (Crane ya listo)
 %hook NSUserDefaults
 - (id)objectForKey:(NSString *)defaultName {
     if (defaultName && !s_inInternalCall) {
         BOOL isLangs = [defaultName isEqualToString:@"AppleLanguages"];
         BOOL isLoc = !isLangs && [defaultName isEqualToString:@"AppleLocale"];
-        if (isLangs || isLoc) {
+        if ((isLangs || isLoc) && isCtorFinishedAcquire()) {
             ensureProfileReadyInline();
             if (s_spoofLocation) {
                 if (isLangs && s_cachedPreferredLangs) return s_cachedPreferredLangs;
@@ -1231,7 +991,7 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     return %orig;
 }
 - (NSArray *)arrayForKey:(NSString *)defaultName {
-    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLanguages"]) {
+    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLanguages"] && isCtorFinishedAcquire()) {
         ensureProfileReadyInline();
         if (s_spoofLocation && s_cachedPreferredLangs) {
             return s_cachedPreferredLangs;
@@ -1240,7 +1000,7 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     return %orig;
 }
 - (NSArray<NSString *> *)stringArrayForKey:(NSString *)defaultName {
-    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLanguages"]) {
+    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLanguages"] && isCtorFinishedAcquire()) {
         ensureProfileReadyInline();
         if (s_spoofLocation && s_cachedPreferredLangs) {
             return s_cachedPreferredLangs;
@@ -1249,7 +1009,7 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     return %orig;
 }
 - (NSString *)stringForKey:(NSString *)defaultName {
-    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLocale"]) {
+    if (defaultName && !s_inInternalCall && [defaultName isEqualToString:@"AppleLocale"] && isCtorFinishedAcquire()) {
         ensureProfileReadyInline();
         if (s_spoofLocation && s_cachedLocaleID) {
             return s_cachedLocaleID;
@@ -1259,24 +1019,24 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 }
 %end
 
-// Ocultacion de archivo local, rutas JB y jitter de espacio libre en disco
+// Ocultar unicamente nuestro archivo local dentro de Library/ del contenedor + offset de disco libre
 %hook NSFileManager
 - (BOOL)fileExistsAtPath:(NSString *)path {
-    if (!s_inInternalCall && (isOwnConfigPath(path) || isJailbreakArtifactPath(path))) {
+    if (!s_inInternalCall && isOwnConfigPath(path)) {
         ensureProfileReadyInline();
         if (s_spoofSecurity) return NO;
     }
     return %orig;
 }
 - (BOOL)fileExistsAtPath:(NSString *)path isDirectory:(BOOL *)isDirectory {
-    if (!s_inInternalCall && (isOwnConfigPath(path) || isJailbreakArtifactPath(path))) {
+    if (!s_inInternalCall && isOwnConfigPath(path)) {
         ensureProfileReadyInline();
         if (s_spoofSecurity) return NO;
     }
     return %orig;
 }
 - (NSDictionary<NSFileAttributeKey, id> *)attributesOfItemAtPath:(NSString *)path error:(NSError * _Nullable *)error {
-    if (!s_inInternalCall && (isOwnConfigPath(path) || isJailbreakArtifactPath(path))) {
+    if (!s_inInternalCall && isOwnConfigPath(path)) {
         ensureProfileReadyInline();
         if (s_spoofSecurity) {
             if (error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
@@ -1350,9 +1110,6 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
 %end
 
 %ctor {
-    // Cargar perfil en fase monohilo (dyld) antes de activar hooks: evita carreras POSIX en setenv("TZ")
-    ensureProfileLoaded();
-
     void *symSysctlbyname = dlsym(RTLD_DEFAULT, "sysctlbyname");
     if (symSysctlbyname) MSHookFunction(symSysctlbyname, (void *)custom_sysctlbyname, (void **)&orig_sysctlbyname);
 
@@ -1368,18 +1125,6 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     void *symGetifaddrs = dlsym(RTLD_DEFAULT, "getifaddrs");
     if (symGetifaddrs) MSHookFunction(symGetifaddrs, (void *)custom_getifaddrs, (void **)&orig_getifaddrs);
 
-    void *symClockGettime = dlsym(RTLD_DEFAULT, "clock_gettime");
-    if (symClockGettime) MSHookFunction(symClockGettime, (void *)custom_clock_gettime, (void **)&orig_clock_gettime);
-
-    void *symClockGettimeNsec = dlsym(RTLD_DEFAULT, "clock_gettime_nsec_np");
-    if (symClockGettimeNsec) MSHookFunction(symClockGettimeNsec, (void *)custom_clock_gettime_nsec_np, (void **)&orig_clock_gettime_nsec_np);
-
-    void *symCFNetProxy = dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
-    if (symCFNetProxy) MSHookFunction(symCFNetProxy, (void *)custom_CFNetworkCopySystemProxySettings, (void **)&orig_CFNetworkCopySystemProxySettings);
-
-    void *symCFPrefApp = dlsym(RTLD_DEFAULT, "CFPreferencesCopyAppValue");
-    if (symCFPrefApp) MSHookFunction(symCFPrefApp, (void *)custom_CFPreferencesCopyAppValue, (void **)&orig_CFPreferencesCopyAppValue);
-
     void *symCFTimeZoneSys = dlsym(RTLD_DEFAULT, "CFTimeZoneCopySystem");
     if (symCFTimeZoneSys) MSHookFunction(symCFTimeZoneSys, (void *)custom_CFTimeZoneCopySystem, (void **)&orig_CFTimeZoneCopySystem);
 
@@ -1393,6 +1138,7 @@ static CFArrayRef custom_CFLocaleCopyPreferredLanguages(void) {
     if (symCFLocaleLangs) MSHookFunction(symCFLocaleLangs, (void *)custom_CFLocaleCopyPreferredLanguages, (void **)&orig_CFLocaleCopyPreferredLanguages);
 
     %init;
+    __atomic_store_n(&s_ctorFinished, YES, __ATOMIC_RELEASE);
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         showOptionalDebugToast(0);
