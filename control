@@ -2,7 +2,7 @@ Package: com.ivm.igfarmshield
 Name: IGFarmShield
 Version: 2.6.3
 Architecture: iphoneos-arm64
-Description: Blindaje pasivo, auditoria de red precisa, visor de datos, asesor de reinicio y espejo Edits para Crane.
+Description: Aislamiento de entorno para Instagram, Edits & Reddit
 Maintainer: IVM
 Author: IVM
 Section: Tweaks
